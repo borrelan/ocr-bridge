@@ -53,6 +53,7 @@ const setup = () => {
   // ocr stub: `config set` is a no-op; `review` logs its argv and writes a
   // result to --output.
   write(bin, 'ocr', `#!/usr/bin/env bash
+if [ "$1" = config ]; then printf '%s\\n' "$*" >> "${root}/ocr-config.log"; fi
 if [ "$1" = review ]; then
   printf '%s\\n' "$*" >> "${root}/ocr.log"
   while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done
@@ -73,15 +74,15 @@ process.exit(Number(process.env.POSTER_EXIT || 0));
       git(work, 'push', '-q', '-f', 'origin', `${sha}:${ref}`);
     }
   };
-  const run = (env) => {
-    const result = spawnSync('bash', [script], {
+  const run = (env, args = []) => {
+    const result = spawnSync('bash', [script, ...args], {
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         ...gitEnv,
         GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'),
         GIT_CONFIG_COUNT: '1',
         GIT_CONFIG_KEY_0: `url.${origin}.insteadOf`,
-        GIT_CONFIG_VALUE_0: 'https://x-access-token:t@github.com/o/r.git',
+        GIT_CONFIG_VALUE_0: 'https://github.com/o/r.git',
         GIT_TOKEN: 't', REPO: 'o/r', PR_NUMBER: '7',
         OCR_LLM_URL: 'http://llm.invalid/v1', OCR_LLM_MODEL: 'm', OCR_LLM_TOKEN: 'x',
         OCR_TMPDIR: path.join(root, 'tmp'),
@@ -98,6 +99,7 @@ process.exit(Number(process.env.POSTER_EXIT || 0));
       status: result.status,
       stderr: result.stderr,
       reviews: read('ocr.log'),
+      configs: read('ocr-config.log'),
       posts: read('poster.log').map((line) => JSON.parse(line)),
     };
   };
@@ -105,8 +107,37 @@ process.exit(Number(process.env.POSTER_EXIT || 0));
 };
 
 const reset = (root) => {
-  for (const name of ['ocr.log', 'poster.log']) fs.rmSync(path.join(root, name), { force: true });
+  for (const name of ['ocr.log', 'ocr-config.log', 'poster.log']) fs.rmSync(path.join(root, name), { force: true });
 };
+
+test('extended reporting is explicit and native keeps the original analysis workload', (t) => {
+  const { root, work, publish, run } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'tmp'));
+  const base = commit(work, 'base.txt', 'base\n', 'base');
+  const head = commit(work, 'src/a.rs', 'fn a() {}\n', 'change');
+  publish({ 'refs/heads/main': base, 'refs/pull/7/head': head });
+  const env = { BASE_REF: 'main', HEAD_SHA: head };
+  let result = run(env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.reviews[0], /--analysis/);
+  assert.equal(result.configs.some((line) => line.includes('llm.extra_headers')), false);
+  reset(root);
+  result = run(env, ['--extended']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.reviews[0], /--analysis --analysis-max-tokens-budget 100000/);
+  reset(root);
+  result = run({ ...env, OCR_REPORT_STYLE: 'extended', OCR_ANALYSIS: 'false',
+    OCR_LLM_EXTRA_HEADERS: 'x-example-session={ocr_session_key}' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.reviews[0], /--analysis/);
+  assert.ok(result.configs.includes('config set llm.extra_headers x-example-session={ocr_session_key}'));
+  reset(root);
+  result = run({ ...env, OCR_REPORT_STYLE: 'invalid' });
+  assert.equal(result.status, 2);
+  assert.deepEqual(result.reviews, []);
+  assert.deepEqual(result.posts, []);
+});
 
 test('a rebase onto a newer base with the same patch carries the review forward', () => {
   const { root, work, publish, run } = setup();

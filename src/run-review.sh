@@ -14,6 +14,21 @@ set -uo pipefail
 
 log() { printf '[ocr-job] %s\n' "$*" >&2; }
 
+# Presentation is additive: preserve native output unless explicitly selected.
+for option in "$@"; do
+  case "$option" in
+    --extended) export OCR_REPORT_STYLE=extended ;;
+    --native) export OCR_REPORT_STYLE=native ;;
+    *) log 'unsupported option (use --extended or --native)'; exit 2 ;;
+  esac
+done
+export OCR_REPORT_STYLE="${OCR_REPORT_STYLE:-native}"
+case "$OCR_REPORT_STYLE" in
+  native) DEFAULT_ANALYSIS=false ;;
+  extended) DEFAULT_ANALYSIS=true ;;
+  *) log 'invalid OCR_REPORT_STYLE (use native or extended)'; exit 2 ;;
+esac
+
 : "${GIT_TOKEN:?}" "${REPO:?}" "${PR_NUMBER:?}" "${BASE_REF:?}" "${HEAD_SHA:?}"
 : "${OCR_LLM_URL:?}" "${OCR_LLM_MODEL:?}" "${OCR_LLM_TOKEN:?}"
 
@@ -25,7 +40,8 @@ export OCR_TMPDIR="$TMPD"
 
 # ocr config set writes under $HOME; keep it writable and ephemeral.
 export HOME="$TMPD/ocr-home"
-mkdir -p "$HOME/.opencodereview"
+export OCR_HOME="$HOME/.opencodereview"
+mkdir -p "$OCR_HOME"
 
 ocr config set llm.url "$OCR_LLM_URL"
 ocr config set llm.model "$OCR_LLM_MODEL"
@@ -33,6 +49,10 @@ ocr config set llm.use_anthropic "${OCR_USE_ANTHROPIC:-false}"
 ocr config set llm.protocol "${OCR_LLM_PROTOCOL:-openai}"
 ocr config set llm.auth_header "${OCR_LLM_AUTH_HEADER:-Authorization}"
 ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
+# Provider-specific headers are opt-in; OCR retains its own native User-Agent.
+if [ -n "${OCR_LLM_EXTRA_HEADERS:-}" ]; then
+  ocr config set llm.extra_headers "$OCR_LLM_EXTRA_HEADERS"
+fi
 ocr config set language "${OCR_LANGUAGE:-English}"
 if [ -n "${OCR_LLM_EXTRA_BODY:-}" ]; then
   ocr config set llm.extra_body "$OCR_LLM_EXTRA_BODY"
@@ -41,7 +61,7 @@ if [ -n "${OCR_LLM_TIMEOUT:-}" ]; then
   ocr config set llm.timeout_sec "$OCR_LLM_TIMEOUT"
 fi
 
-WORK="${OCR_WORKDIR:-/workspace}"
+WORK="${OCR_WORKDIR:-/workspace/repo}"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 cd "$WORK"
@@ -63,9 +83,16 @@ case "$PROVIDER" in
     ;;
 esac
 
-git config --global safe.directory '*'
+git check-ref-format "refs/heads/${BASE_REF}" >/dev/null || exit 1
+export GIT_TERMINAL_PROMPT=0 GIT_AUTH_USER
+export GIT_ASKPASS="$TMPD/git-askpass.sh"
+cat > "$GIT_ASKPASS" <<'ASKPASS'
+#!/usr/bin/env bash
+case "$1" in *Username*) printf '%s' "$GIT_AUTH_USER" ;; *) printf '%s' "$GIT_TOKEN" ;; esac
+ASKPASS
+chmod 700 "$GIT_ASKPASS"
 git init -q
-git remote add origin "${GIT_SCHEME}://${GIT_AUTH_USER}:${GIT_TOKEN}@${GIT_HOST}/${REPO}.git"
+git remote add origin "${GIT_SCHEME}://${GIT_HOST}/${REPO}.git"
 
 log "provider ${PROVIDER} (${GIT_SCHEME}://${GIT_HOST})"
 log "fetching ${REPO} ${BASE_REF} and PR #${PR_NUMBER}"
@@ -83,6 +110,10 @@ BASE_SHA="$(git rev-parse "origin/${BASE_REF}")"
 REVIEWED_HEAD="$(git rev-parse "refs/remotes/origin/pr-${PR_NUMBER}")"
 export OCR_BASE_SHA="$BASE_SHA"
 export OCR_REVIEWED_HEAD="$REVIEWED_HEAD"
+if [ "$REVIEWED_HEAD" != "$HEAD_SHA" ]; then
+  log "PR head changed before this job started; refusing to publish a review for a different commit"
+  exit 1
+fi
 
 is_off() { case "${1:-}" in false|0|no|FALSE|False) return 0 ;; *) return 1 ;; esac; }
 
@@ -144,6 +175,11 @@ if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
     log "checkpoint ${CHECKPOINT_SHA} unusable; reviewing the full range"
   fi
 fi
+
+export OCR_FROM_REF="$FROM_REF"
+export OCR_FROM_SHA="$(git rev-parse "$FROM_REF")"
+export OCR_REVIEW_MODE=full
+[ "$FROM_REF" = "${CHECKPOINT_SHA:-}" ] && export OCR_REVIEW_MODE=incremental
 
 log "reviewing ${REPO}#${PR_NUMBER} (${FROM_REF}...${HEAD_SHA})"
 
@@ -228,6 +264,9 @@ fi
 # defaults still apply otherwise (effort=medium, task timeout=15 min scaled by
 # effort, no token budget, template tool-round cap).
 TUNING_ARGS=()
+if [ "${OCR_ANALYSIS:-$DEFAULT_ANALYSIS}" = true ]; then
+  TUNING_ARGS+=(--analysis --analysis-max-tokens-budget "${OCR_ANALYSIS_MAX_TOKENS_BUDGET:-100000}")
+fi
 [ -n "${OCR_EFFORT:-}" ] && TUNING_ARGS+=(--effort "${OCR_EFFORT}")
 [ -n "${OCR_TASK_TIMEOUT:-}" ] && TUNING_ARGS+=(--timeout "${OCR_TASK_TIMEOUT}")
 [ -n "${OCR_MAX_TOKENS_BUDGET:-}" ] && TUNING_ARGS+=(--max-tokens-budget "${OCR_MAX_TOKENS_BUDGET}")
@@ -265,8 +304,16 @@ tail -n 40 "$TMPD/ocr.stderr" >&2 || true
 
 if [ ! -s "$TMPD/result.json" ]; then
   log "no result JSON produced (ocr rc=${rc})"
-  exit "${rc:-1}"
+  node -e '
+    require("fs").writeFileSync(process.env.OCR_TMPDIR + "/result.json", JSON.stringify({
+      status: "failed", message: "Review could not complete", comments: [],
+      warnings: [{ code: "review_execution_failed", message: "Review execution failed; retained logs are available to the operator." }],
+      manifest: { coverage: { failed: [] } }
+    }));'
+  node "$POSTER" "$TMPD/result.json"
+  exit 1
 fi
 
 log "posting review (ocr rc=${rc})"
 node "$POSTER" "$TMPD/result.json"
+exit "$rc"

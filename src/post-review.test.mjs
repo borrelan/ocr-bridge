@@ -8,33 +8,40 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   severityRank,
-  severityPrefix,
+  severityPrefix as formatSeverityPrefix,
+  commentBody as formatCommentBody,
   shouldSkipPath,
   dedupeFindings,
   normalizeFindings,
-  toInlineComments,
+  toInlineComments as formatInlineComments,
   overlaps,
   filterIncremental,
   filterIncrementalByBody,
-  buildSummary,
+  buildSummary as formatSummary,
   checkpointFrom,
   resolveOutdated,
   previousRound,
   quotesCode,
   demoteUnquoted,
-  carryForwardSummary,
+  carryForwardSummary as formatCarryForward,
   MARKER,
 } from './post-review.mjs';
 import { parseCheckpoint } from './receiver.mjs';
 
 const run = promisify(execFile);
 const here = path.dirname(new URL(import.meta.url).pathname);
+// Existing enriched assertions explicitly opt in; production defaults stay native.
+const severityPrefix = (value) => formatSeverityPrefix(value, 'extended');
+const commentBody = (finding, options = {}) => formatCommentBody(finding, { style: 'extended', ...options });
+const toInlineComments = (findings, options = {}) => formatInlineComments(findings, { style: 'extended', ...options });
+const buildSummary = (options) => formatSummary({ style: 'extended', ...options });
+const carryForwardSummary = (body, options) => formatCarryForward(body, { style: 'extended', ...options });
 
 test('severity mapping', () => {
-  assert.equal(severityPrefix('critical'), 'Important — ');
-  assert.equal(severityPrefix('high'), 'Important — ');
-  assert.equal(severityPrefix('medium'), 'Nit — ');
-  assert.equal(severityPrefix('low'), 'Nit — ');
+  assert.equal(severityPrefix('critical'), 'Critical — ');
+  assert.equal(severityPrefix('high'), 'High — ');
+  assert.equal(severityPrefix('medium'), 'Medium — ');
+  assert.equal(severityPrefix('low'), 'Low — ');
   assert.equal(severityPrefix(''), '');
   assert.ok(severityRank('critical') > severityRank('low'));
 });
@@ -48,13 +55,13 @@ test('skips generated/lockfile paths', () => {
 
 test('dedupes one finding per root cause, keeping the highest severity', () => {
   const findings = [
-    { path: 'a.py', category: 'bug', existing_code: 'x=1', severity: 'medium', content: 'low' },
-    { path: 'a.py', category: 'bug', existing_code: 'x=1', severity: 'high', content: 'high' },
+    { path: 'a.py', category: 'bug', existing_code: 'x=1', severity: 'medium', content: 'same defect' },
+    { path: 'a.py', category: 'bug', existing_code: 'x=1', severity: 'high', content: 'same defect' },
     { path: 'a.py', category: 'bug', existing_code: 'y=2', severity: 'low', content: 'other' },
   ];
   const out = dedupeFindings(findings);
   assert.equal(out.length, 2);
-  assert.equal(out.find((f) => f.content === 'high').severity, 'high');
+  assert.equal(out.find((f) => f.content === 'same defect').severity, 'high');
 });
 
 test('normalizes: filters paths, Important first, caps nits', () => {
@@ -83,12 +90,12 @@ test('builds inline comments with start/end and suggestions', () => {
   }]);
   assert.equal(comment.line, 5);
   assert.equal(comment.start_line, 3);
-  assert.match(comment.body, /^Important — bad/);
+  assert.match(comment.body, /^High — bad/);
   assert.match(comment.body, /```suggestion\nfixed\n```/);
 });
 
 test('incremental overlap', () => {
-  const existing = [{ path: 'a.py', line: 10, start_line: 8 }];
+  const existing = [{ path: 'a.py', line: 10, start_line: 8, body: 'x' }];
   assert.ok(overlaps({ path: 'a.py', line: 9 }, existing[0]));
   assert.ok(!overlaps({ path: 'b.py', line: 9 }, existing[0]));
   const filtered = filterIncremental(
@@ -181,6 +188,11 @@ test('end-to-end poster against a mock GitHub API', async () => {
       env: {
         ...process.env,
         GITHUB_API_URL: `http://127.0.0.1:${port}`,
+        OCR_GITHUB_APP_ID: '77',
+        OCR_REPORT_STYLE: 'extended',
+        GIT_PROVIDER: 'github',
+        OCR_RECEIVER_URL: '',
+        OCR_RESOLVE_OUTDATED: 'false',
         GIT_TOKEN: 't',
         REPO: 'o/r',
         PR_NUMBER: '1',
@@ -196,7 +208,7 @@ test('end-to-end poster against a mock GitHub API', async () => {
   assert.ok(review, 'posted a review');
   const payload = JSON.parse(review.body);
   assert.equal(payload.comments.length, 1, 'lockfile finding was filtered');
-  assert.match(payload.comments[0].body, /^Important — /);
+  assert.match(payload.comments[0].body, /^High — /);
 
   const summary = received.find(
     (r) => r.method === 'POST' && r.url.includes('/issues/1/comments'),
@@ -252,6 +264,7 @@ test('end-to-end poster against a mock Gitea API', async () => {
       env: {
         ...process.env,
         GIT_PROVIDER: 'gitea',
+        OCR_RECEIVER_URL: '',
         GITEA_API_URL: `http://127.0.0.1:${port}/api/v1`,
         GITEA_BOT_LOGIN: 'alice',
         GIT_TOKEN: 'pat',
@@ -323,7 +336,8 @@ test('resolve_outdated: only the bot\'s own uncovered outdated threads', async (
   const bot = 'ocr-app[bot]';
   // GraphQL reports the App's login without the `[bot]` suffix REST uses.
   const comment = (login, line) => ({
-    author: { login: login.replace(/\[bot\]$/, '') }, path: 'a.py', line, originalLine: line,
+    author: { login: login.replace(/\[bot\]$/, ''), __typename: login === bot ? 'Bot' : 'User' },
+    path: 'a.py', line, originalLine: line,
   });
   const threads = [
     { id: 'stale', isResolved: false, isOutdated: true, comments: { nodes: [comment(bot, 5)] } },
@@ -338,6 +352,11 @@ test('resolve_outdated: only the bot\'s own uncovered outdated threads', async (
     { id: 'covered', isResolved: false, isOutdated: true, comments: { nodes: [comment(bot, 20)] } },
   ];
   const mutations = [];
+  for (const thread of threads) thread.comments.pageInfo = { hasNextPage: false };
+  threads.push({
+    id: 'unseen-replies', isResolved: false, isOutdated: true,
+    comments: { nodes: [comment(bot, 30)], pageInfo: { hasNextPage: true } },
+  });
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
@@ -366,13 +385,13 @@ test('resolve_outdated: only the bot\'s own uncovered outdated threads', async (
   try {
     assert.deepEqual(
       await resolveOutdated({ ...args, mode: 'report' }),
-      { resolved: 0, wouldResolve: 1, skipped: 2 },
+      { resolved: 0, wouldResolve: 1, skipped: 3 },
     );
     assert.deepEqual(mutations, [], 'report mode mutates nothing');
 
     assert.deepEqual(
       await resolveOutdated({ ...args, mode: 'true' }),
-      { resolved: 1, wouldResolve: 0, skipped: 2 },
+      { resolved: 1, wouldResolve: 0, skipped: 3 },
     );
     assert.deepEqual(mutations, ['stale']);
 
@@ -471,7 +490,7 @@ test('an Important finding that quotes no code is demoted to a nit', () => {
   assert.equal(demoted[1].severity, 'critical');
   assert.equal(demoted[2], findings[2]);
   const { inline } = normalizeFindings(findings, { maxNits: 0, demote: true });
-  assert.deepEqual(inline.map((f) => f.content), ['`split(",")` drops the last field']);
+  assert.deepEqual(inline.map((f) => f.content), ['`split(",")` drops the last field', 'could race under load']);
   assert.equal(normalizeFindings(findings, { maxNits: 0 }).inline.length, 2, 'off without demote');
 });
 
@@ -503,8 +522,12 @@ test('carry-forward moves the checkpoint, keeps the review and replaces an earli
 });
 
 // A mock GitHub API whose PR already has a sticky summary from `round` reviews.
-const mockGithub = async (stickyBody) => {
+const mockGithub = async (stickyBody, {
+  issuePages, reviewPages, failInline = false, discoveryStatus = 200, inlineResponses = [],
+  authenticatedLogin = 'alice', userStatus = 200,
+} = {}) => {
   const received = [];
+  let reviewAttempt = 0;
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
@@ -514,11 +537,26 @@ const mockGithub = async (stickyBody) => {
         res.writeHead(code, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(payload));
       };
-      if (req.method === 'GET' && req.url.includes('/pulls/1/comments')) return json(200, []);
-      if (req.method === 'GET' && req.url.includes('/issues/1/comments')) {
-        return json(200, stickyBody ? [{ id: 9, body: stickyBody, user: { login: 'bot[bot]' } }] : []);
+      const page = Number(new URL(req.url, 'http://localhost').searchParams.get('page') || 1);
+      if (req.method === 'GET' && req.url === '/user') return json(userStatus,
+        userStatus === 200 ? { login: authenticatedLogin } : { message: 'private provider exception' });
+      if (req.method === 'GET' && req.url.endsWith('/pulls/1/reviews')) return json(200, []);
+      if (req.method === 'GET' && req.url.includes('/pulls/1/comments')) {
+        return json(discoveryStatus, discoveryStatus === 200 ? reviewPages?.[page - 1] || []
+          : { message: 'private provider exception' });
       }
-      if (req.method === 'POST' && req.url.includes('/pulls/1/reviews')) return json(200, { id: 2 });
+      if (req.method === 'GET' && req.url.includes('/issues/1/comments')) {
+        return json(200, issuePages?.[page - 1] || (stickyBody ? [{
+          id: 9, body: stickyBody, user: { login: 'bot[bot]', type: 'Bot' },
+          performed_via_github_app: { id: 77 },
+        }] : []));
+      }
+      if (req.method === 'POST' && req.url.includes('/pulls/1/reviews')) {
+        const status = inlineResponses[reviewAttempt++];
+        if (status === 'disconnect') return req.socket.destroy();
+        if (status) return json(status, status >= 400 ? { message: 'private provider exception' } : { id: 2 });
+        return json(failInline ? 422 : 200, failInline ? { message: 'private provider exception' } : { id: 2 });
+      }
       if (req.method === 'PATCH' && req.url.includes('/issues/comments/9')) return json(200, { id: 9 });
       if (req.method === 'POST' && req.url.includes('/issues/1/comments')) return json(200, { id: 3 });
       if (req.url.includes('/graphql')) return json(200, { data: {} });
@@ -550,15 +588,22 @@ const postWith = async (url, result, extra = {}) => run(process.execPath, ['post
   env: {
     ...process.env,
     GITHUB_API_URL: url,
+    GIT_PROVIDER: 'github',
+    OCR_GITHUB_APP_ID: '77',
+    OCR_BOT_LOGIN: '',
     GITHUB_GRAPHQL_URL: `${url}/graphql`,
     GIT_TOKEN: 't',
     REPO: 'o/r',
     PR_NUMBER: '1',
     HEAD_SHA: 'abc1234',
     OCR_INCREMENTAL: 'true',
+    OCR_RESOLVE_OUTDATED: 'false',
     OCR_RECEIVER_URL: '',
     OCR_REVIEWED_HEAD: 'c'.repeat(40),
     OCR_BASE_SHA: 'd'.repeat(40),
+    OCR_FROM_REF: 'd'.repeat(40),
+    OCR_REVIEW_MODE: 'full',
+    OCR_REPORT_STYLE: 'extended',
     ...extra,
   },
 });
@@ -587,12 +632,16 @@ test('nits once: the first review posts nits inline, later reviews keep them in 
   } finally {
     later.server.close();
   }
-  assert.deepEqual(inlineOf(later.received), ['Important — `f(None)` raises TypeError']);
+  assert.deepEqual(inlineOf(later.received), [
+    commentBody({ path: 'src/a.py', start_line: 3, end_line: 3, severity: 'high', content: '`f(None)` raises TypeError' }),
+    commentBody({ path: 'src/b.py', start_line: 1, end_line: 1, severity: 'medium', content: 'add a docstring' }),
+  ]);
   const summary = summaryOf(later.received);
   assert.match(summary, /<!-- ocr-round: 2 -->/);
-  assert.match(summary, /<details><summary>Nits \(listed here only/);
-  assert.match(summary, /`src\/a\.py` — rename tmp/);
-  assert.match(summary, /`src\/b\.py` — add a docstring/);
+  assert.match(summary, /<details><summary>Additional findings \(low-severity inline limit and configured routes/);
+  assert.match(summary, /`src\/a\.py:9`/);
+  assert.match(summary, /Low — rename tmp/);
+  assert.match(summary, /\| Medium \| 1 \|/);
 
   const off = await mockGithub(`${MARKER}\nReviewed\n<!-- ocr-round: 1 -->`);
   try {
@@ -625,7 +674,9 @@ test('demoting unquoted Important findings is opt-in', async () => {
   } finally {
     byDefault.server.close();
   }
-  assert.deepEqual(inlineOf(byDefault.received), ['Important — The install step is wrong']);
+  assert.deepEqual(inlineOf(byDefault.received), [commentBody({
+    path: 'docs/a.md', start_line: 2, end_line: 2, severity: 'high', content: 'The install step is wrong',
+  })]);
 
   const enabled = await mockGithub(null);
   try {
@@ -633,7 +684,10 @@ test('demoting unquoted Important findings is opt-in', async () => {
   } finally {
     enabled.server.close();
   }
-  assert.deepEqual(inlineOf(enabled.received), ['Nit — The install step is wrong']);
+  assert.deepEqual(inlineOf(enabled.received), [commentBody({
+    path: 'docs/a.md', start_line: 2, end_line: 2, severity: 'medium', content: 'The install step is wrong',
+    demoted_from: 'high',
+  })]);
 });
 
 test('--carry-forward patches the sticky summary and posts no review', async () => {
@@ -661,4 +715,443 @@ test('--carry-forward patches the sticky summary and posts no review', async () 
     empty.server.close();
   }
   assert.equal(empty.received.some((r) => r.method === 'POST'), false);
+});
+
+const finding = (extra = {}) => ({
+  path: 'src/a.py', start_line: 3, end_line: 3, severity: 'high', category: 'bug',
+  existing_code: 'load(path)', content: '`load("")` returns the parent directory', ...extra,
+});
+const reportData = (comments = [finding()], extra = {}) => ({
+  status: 'complete', summary: { files_reviewed: 1 }, comments,
+  manifest: { coverage: { failed: [] } }, ...extra,
+});
+const renderReport = (data, extra = {}) => buildSummary({
+  data, admitted: data.comments || [], posted: 0, total: data.comments?.length || 0,
+  failed: [], deferred: [], suppressed: 0, ...extra,
+});
+const publishedSummary = (api) => JSON.parse(api.received.find((r) =>
+  ['PATCH', 'POST'].includes(r.method) && r.url.includes('/issues/')).body).body;
+const fixturePoster = async (t, data, options = {}, env = {}, rejects = false) => {
+  const api = await mockGithub(null, options);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-report-'));
+  t.after(() => { api.server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const file = path.join(dir, 'result.json');
+  fs.writeFileSync(file, JSON.stringify(data));
+  if (rejects) await assert.rejects(postWith(api.url, [file], env), (error) => {
+    assert.equal(error.code, 1);
+    assert.doesNotMatch(error.stderr, /private provider exception|PRIVATE_|fetch failed|ECONNRESET/);
+    return true;
+  });
+  else await postWith(api.url, [file], env);
+  return api;
+};
+
+test('report status distinguishes partial, skipped, failed and unknown coverage', () => {
+  for (const [data, status, coverage] of [
+    [reportData(), 'Complete', 'Complete for selected items'],
+    [reportData([], { status: 'partial' }), 'Partial', 'Incomplete'],
+    [reportData([], { status: 'failed', message: 'private stack trace' }), 'Failed', 'Incomplete'],
+    [reportData([], { status: 'skipped' }), 'Skipped', 'No review performed'],
+    [reportData([], { manifest: undefined }), 'Unknown', 'Unknown'],
+    [reportData([], { manifest: { coverage: {} } }), 'Unknown', 'Unknown'],
+    [reportData([], { manifest: { coverage: { failed: [{ path: 'b.py', classification: 'timeout' }] } } }),
+      'Partial', 'Incomplete'],
+  ]) {
+    const text = renderReport(data);
+    assert.match(text, new RegExp(`Status: \\*\\*${status}\\*\\*`));
+    assert.match(text, new RegExp(`Coverage: ${coverage}`));
+    assert.match(text, /model analysis; execution not demonstrated/);
+    assert.match(text, /Behavior walkthrough: not provided/);
+    assert.doesNotMatch(text, /private stack trace/);
+  }
+});
+
+test('report shows actual identity, range, severity and reconciled delivery counts', () => {
+  const comments = [finding(), finding({ severity: 'critical', content: 'crash' }),
+    finding({ severity: 'medium', content: 'wrong value' }), finding({ severity: 'low', content: 'style' })];
+  const text = renderReport(reportData(comments), {
+    posted: 1, suppressed: 1, deferred: [comments[3]],
+    failed: [{ path: 'src/a.py', line: 3, body: commentBody(comments[1]) }],
+    context: { OCR_REVIEWED_HEAD: 'a'.repeat(40), HEAD_SHA: 'b'.repeat(40),
+      OCR_BASE_SHA: 'c'.repeat(40), OCR_FROM_REF: 'd'.repeat(40), OCR_REVIEW_MODE: 'incremental' },
+  });
+  assert.match(text, new RegExp(`Reviewed head: \\x60${'a'.repeat(40)}\\x60`));
+  assert.match(text, new RegExp(`Requested head: \\x60${'b'.repeat(40)}\\x60`));
+  assert.match(text, new RegExp(`${'d'.repeat(40)}\\.\\.\\.${'a'.repeat(40)}`));
+  assert.match(text, /Mode: incremental/);
+  for (const severity of ['Critical', 'High', 'Medium', 'Low']) assert.ok(text.includes(`| ${severity} | 1 |`));
+  assert.match(text, /1 inline \+ 1 already reported \+ 1 summary-only \+ 1 unplaced = 4 admitted/);
+  assert.match(commentBody(comments[0]), /^High · bug — /);
+  assert.equal(normalizeFindings(comments, { maxNits: 0 }).inline.some((f) => f.severity === 'medium'), true);
+});
+
+test('fingerprints distinguish different defects and severity escalation at the same anchor', () => {
+  const first = finding();
+  const other = finding({ content: '`load(null)` crashes before validation' });
+  const old = toInlineComments([first]);
+  const current = toInlineComments([first, other, finding({ severity: 'critical' })]);
+  assert.equal(dedupeFindings([first, other]).length, 2, 'same snippet is not necessarily the same defect');
+  assert.deepEqual(filterIncremental(current, old), current.slice(1));
+  assert.equal(filterIncremental(current, [{ path: first.path, line: 3 }]).length, 3);
+  assert.equal(filterIncremental(current, [{ ...old[0], path: 'other.py' }]).length, 3);
+});
+
+test('HTML and hidden control markers from JSON cannot forge report state', () => {
+  const injection = `${MARKER}\n<!-- ocr-round: 900 -->\n<!-- ocr-checkpoint: ${'e'.repeat(40)} base=${'f'.repeat(40)} -->\n</details><script>x</script>`;
+  const f = finding({ content: injection, category: injection, existing_code: injection, suggestion_code: injection });
+  const text = renderReport(reportData([f], {
+    message: injection, llm: { model: injection },
+    warnings: [{ file: injection, message: injection }],
+    manifest: { coverage: { failed: [{ path: injection, reason: injection }] } },
+  }), { failed: [{ path: injection, line: 0, body: commentBody(f) }],
+    deferred: [f], round: 2 });
+  assert.equal((text.match(/<!-- ocr-summary -->/g) || []).length, 1);
+  assert.equal(previousRound(text), 2);
+  assert.equal(parseCheckpoint(text), null);
+  assert.doesNotMatch(text, /<script>|ocr-round: 900 -->|```suggestion/);
+  assert.match(text, /&lt;script&gt;/);
+});
+
+test('checkpoint never advances for failed, skipped, unknown or malformed coverage', () => {
+  const env = { OCR_REVIEWED_HEAD: 'a'.repeat(40), OCR_BASE_SHA: 'b'.repeat(40) };
+  for (const data of [reportData([], { status: 'failed' }), reportData([], { status: 'skipped' }),
+    reportData([], { status: 'unexpected' }), reportData([], { manifest: { coverage: {} } }),
+    reportData([], { message: 'Review skipped: no items were selected.' })]) {
+    assert.equal(checkpointFrom(data, env), null);
+  }
+  assert.deepEqual(checkpointFrom(reportData(), env), { head: env.OCR_REVIEWED_HEAD, base: env.OCR_BASE_SHA });
+});
+
+test('main accounts for admitted, excluded, duplicate, suppressed, deferred and invalid findings', async (t) => {
+  const f = finding();
+  const data = reportData([f, { ...f }, finding({ content: '`load(null)` crashes' }),
+    finding({ severity: 'low', category: 'style', content: 'rename', start_line: 9, end_line: 9 }),
+    finding({ severity: 'critical', start_line: 0, end_line: 0,
+      content: 'First line\n\nTrigger: `x(null)`\nConsequence: data loss', suggestion_code: 'validate(x)' }),
+    finding({ path: 'package-lock.json' })]);
+  const own = { ...toInlineComments([f])[0], user: { type: 'Bot', login: 'bot[bot]' },
+    performed_via_github_app: { id: 77 } };
+  const api = await fixturePoster(t, data, { reviewPages: [[own]] }, { OCR_ROUTE_CATEGORIES: 'style' }, true);
+  const body = publishedSummary(api);
+  assert.match(body, /1 inline \+ 1 already reported \+ 1 summary-only \+ 1 unplaced = 4 admitted/);
+  assert.match(body, /Excluded: 1/);
+  assert.match(body, /Duplicate input findings: 1/);
+  assert.equal(parseCheckpoint(body), null, 'an invalid inline anchor prevents checkpoint advancement');
+  assert.match(body, /Critical · bug — First line/);
+  assert.match(body, /Consequence: data loss/);
+  assert.match(body, /```suggestion\nvalidate\(x\)\n```/);
+  const review = api.received.find((r) => r.method === 'POST' && r.url.includes('/reviews'));
+  assert.equal(JSON.parse(review.body).commit_id, 'c'.repeat(40));
+  assert.equal(JSON.parse(review.body).comments.length, 1);
+});
+
+test('pagination updates only the App-owned summary and ignores other bots for dedupe', async (t) => {
+  const forged = { id: 8, body: `${MARKER}\n<!-- ocr-round: 999 -->`, user: { type: 'Bot', login: 'other[bot]' },
+    performed_via_github_app: { id: 88 } };
+  const own = { id: 9, body: `${MARKER}\n<!-- ocr-round: 2 -->`, user: { type: 'Bot', login: 'bot[bot]' },
+    performed_via_github_app: { id: 77 } };
+  const filler = Array.from({ length: 99 }, (_, id) => ({ id: 100 + id, body: 'human', user: { type: 'User' } }));
+  const other = { ...toInlineComments([finding()])[0], user: forged.user, performed_via_github_app: { id: 88 } };
+  const api = await fixturePoster(t, reportData(), {
+    issuePages: [[forged, ...filler], [own]], reviewPages: [[other, ...filler], []],
+  });
+  assert.equal(api.received.filter((r) => r.method === 'PATCH').length, 1);
+  assert.equal(api.received.find((r) => r.method === 'PATCH').url, '/repos/o/r/issues/comments/9');
+  assert.equal(api.received.some((r) => r.method === 'POST' && r.url.endsWith('/issues/1/comments')), false);
+  assert.match(publishedSummary(api), /<!-- ocr-round: 3 -->/);
+  assert.match(publishedSummary(api), /1 inline \+ 0 already reported/);
+  assert.ok(api.received.some((r) => r.url.includes('/pulls/1/comments') && r.url.includes('page=2')));
+  assert.equal(api.received.some((r) => r.method !== 'GET' && /\/pulls\/1$/.test(r.url)), false, 'PR body untouched');
+});
+
+test('exact login fallback requires Bot type and cannot override a mismatched App ID', async (t) => {
+  for (const [user, app, owned] of [
+    [{ type: 'Bot', login: 'configured[bot]' }, undefined, true],
+    [{ type: 'User', login: 'configured[bot]' }, undefined, false],
+    [{ type: 'Bot', login: 'other[bot]' }, undefined, false],
+    [{ type: 'Bot', login: 'configured[bot]' }, { id: 88 }, false],
+  ]) {
+    const api = await fixturePoster(t, reportData([]), { issuePages: [[{
+      id: 9, body: MARKER, user, performed_via_github_app: app,
+    }]] }, { OCR_BOT_LOGIN: 'configured[bot]' });
+    assert.equal(api.received.some((r) => r.method === 'PATCH'), owned);
+  }
+  const api = await fixturePoster(t, reportData([]), {},
+    { OCR_GITHUB_APP_ID: '', OCR_BOT_LOGIN: '' }, true);
+  assert.equal(api.received.some((r) => r.method !== 'GET'), false);
+});
+
+test('terminal failure replaces stale success without checkpoint or thread resolution', async (t) => {
+  const old = { id: 9, body: `${MARKER}\n<!-- ocr-round: 4 -->\n<!-- ocr-checkpoint: ${'a'.repeat(40)} base=${'b'.repeat(40)} -->`,
+    user: { type: 'Bot', login: 'bot[bot]' }, performed_via_github_app: { id: 77 } };
+  const api = await fixturePoster(t, { status: 'failed', message: 'Review could not complete', comments: [],
+    warnings: [{ code: 'review_execution_failed', message: 'Review execution failed; retained logs are available to the operator.' }],
+    manifest: { coverage: { failed: [] } } }, { issuePages: [[old]] }, { OCR_RESOLVE_OUTDATED: 'true' });
+  const body = publishedSummary(api);
+  assert.match(body, /Status: \*\*Failed\*\*/);
+  assert.match(body, /Review could not complete/);
+  assert.match(body, /retained logs are available to the operator/);
+  assert.equal(parseCheckpoint(body), null);
+  assert.equal(previousRound(body), 4);
+  assert.equal(api.received.some((r) => r.url.includes('graphql') || r.url.includes('/reviews')), false);
+});
+
+test('failed inline API retains complete evidence without leaking provider errors', async (t) => {
+  const api = await fixturePoster(t, reportData([finding({ content: 'Trigger: `x(null)`\nConsequence: crash\nEvidence: `x.value`' })]),
+    { failInline: true }, {}, true);
+  const body = publishedSummary(api);
+  assert.match(body, /Consequence: crash/);
+  assert.match(body, /Evidence: `x.value`/);
+  assert.doesNotMatch(body, /&lt;!-- ocr-finding:/, 'publisher fingerprints stay out of visible fallback prose');
+  assert.match(body, /0 inline \+ 0 already reported \+ 0 summary-only \+ 1 unplaced = 1 admitted/);
+  assert.doesNotMatch(body, /private provider exception/);
+});
+
+test('an owned finding on a later review-comment page is suppressed', async (t) => {
+  const filler = Array.from({ length: 100 }, (_, id) => ({ id, body: 'unrelated',
+    user: { type: 'Bot', login: 'other[bot]' }, performed_via_github_app: { id: 88 } }));
+  const own = { ...toInlineComments([finding()])[0], user: { type: 'Bot', login: 'bot[bot]' },
+    performed_via_github_app: { id: 77 } };
+  const api = await fixturePoster(t, reportData(), { reviewPages: [filler, [own]] });
+  assert.match(publishedSummary(api), /0 inline \+ 1 already reported \+ 0 summary-only \+ 0 unplaced = 1 admitted/);
+  assert.equal(api.received.some((r) => r.method === 'POST' && r.url.includes('/reviews')), false);
+});
+
+const analysisContext = { OCR_REVIEWED_HEAD: 'c'.repeat(40), OCR_FROM_SHA: 'd'.repeat(40) };
+const analysisData = (meta = {}, extra = {}) => reportData([], {
+  analysis: '### Behavior and compatibility\n\n| Before | After |\n| --- | --- |\n| Rejects | Accepts |',
+  analysis_raw: 'PRIVATE_RAW_OBSERVATIONS',
+  analysis_meta: {
+    schema_version: 'ocr.review-analysis/v2', execution_status: 'complete',
+    comparison: { old: 'd'.repeat(40), head: 'c'.repeat(40), repository: 'PRIVATE_REPOSITORY' },
+    artifact_dir: 'PRIVATE_ARTIFACTS', observations: ['PRIVATE_OBSERVATIONS'],
+    ...meta,
+  }, ...extra,
+});
+
+test('actual OCR v2 Markdown analysis is bounded, safe and independently labeled', () => {
+  const complete = renderReport(analysisData(), { context: analysisContext });
+  assert.match(complete, /Behavior walkthrough: \*\*Complete\*\*/);
+  assert.match(complete, /\| Rejects \| Accepts \|/);
+  assert.doesNotMatch(complete, /PRIVATE_|not provided/);
+  const partial = renderReport(analysisData({ execution_status: 'partial', stop_reason: 'token_budget',
+    declared_completion: 'complete' }), { context: analysisContext });
+  assert.match(partial, /Coverage: Complete for selected items/);
+  assert.match(partial, /Behavior walkthrough: \*\*Partial\*\*/);
+  assert.match(partial, /token budget/i);
+  assert.doesNotMatch(partial, /Behavior walkthrough: \*\*Complete/);
+  const bounded = renderReport(analysisData({}, { analysis: '<!-- ocr-round: 900 -->\n' + 'x'.repeat(21000) }),
+    { context: analysisContext });
+  assert.match(bounded, /&lt;!-- ocr-round: 900 --&gt;/);
+  assert.match(bounded, /truncated at 20,000 characters/);
+  assert.doesNotMatch(bounded, /x{20001}|<!-- ocr-round: 900 -->/);
+});
+
+test('unbound, failed and unrecognized analysis is withheld with a finite explanation', () => {
+  for (const [data, context] of [
+    [analysisData(), {}], [analysisData(), { ...analysisContext, OCR_FROM_SHA: undefined }],
+    [analysisData({ schema_version: 'unknown' }), analysisContext],
+    [analysisData({ execution_status: 'failed' }), analysisContext],
+    [analysisData({ execution_status: 'unknown' }), analysisContext],
+    [analysisData({ comparison: { old: 'a'.repeat(40), head: 'c'.repeat(40) } }), analysisContext],
+    [analysisData({ comparison: { old: 'd'.repeat(40), head: 'a'.repeat(40) } }), analysisContext],
+    [analysisData({}, { head_sha: 'a'.repeat(40) }), analysisContext],
+    [analysisData({}, { context: { head: 'a'.repeat(40) } }), analysisContext],
+  ]) {
+    const text = renderReport(data, { context });
+    assert.match(text, /Behavior walkthrough: not provided\. Unavailable:/);
+    assert.doesNotMatch(text, /\| Rejects \| Accepts \||PRIVATE_/);
+  }
+  const text = renderReport(analysisData(), { context: { head: 'c'.repeat(40), OCR_FROM_SHA: 'd'.repeat(40) } });
+  assert.match(text, /\| Rejects \| Accepts \|/);
+});
+
+test('dedupe discovery 503 fails closed, retains evidence and cannot advance checkpoint', async (t) => {
+  const api = await fixturePoster(t, reportData(), { discoveryStatus: 503 }, {}, true);
+  assert.equal(api.received.some((r) => r.method === 'POST' && r.url.includes('/reviews')), false);
+  const text = publishedSummary(api);
+  assert.match(text, /duplicate detection.*unavailable/i);
+  assert.match(text, /1 unplaced = 1 admitted/);
+  assert.equal(parseCheckpoint(text), null);
+  assert.doesNotMatch(text, /private provider exception/);
+});
+
+test('uncertain batch outcomes are not replayed and retain only the prior owned checkpoint', async (t) => {
+  for (const outcome of [500, 503, 401, 'disconnect']) {
+    const old = { id: 9, body: `${MARKER}\n<!-- ocr-checkpoint: ${'a'.repeat(40)} base=${'b'.repeat(40)} -->`,
+      user: { type: 'Bot', login: 'bot[bot]' }, performed_via_github_app: { id: 77 } };
+    const api = await fixturePoster(t, reportData([finding(), finding({ path: 'other.py' })]), {
+      inlineResponses: [outcome], issuePages: [[old]],
+    }, {}, true);
+    assert.equal(api.received.filter((r) => r.method === 'POST' && r.url.includes('/reviews')).length, 1);
+    const text = publishedSummary(api);
+    assert.deepEqual(parseCheckpoint(text), { head: 'a'.repeat(40), base: 'b'.repeat(40) });
+    assert.match(text, /outcome.*uncertain/i);
+    assert.match(text, /2 unplaced = 2 admitted/);
+    assert.doesNotMatch(text, /private provider exception/);
+  }
+});
+
+test('only explicit 400 or 422 batch rejection permits individual validation fallback', async (t) => {
+  for (const status of [400, 422]) {
+    const api = await fixturePoster(t, reportData([finding(), finding({ path: 'other.py' })]),
+      { inlineResponses: [status, 200, 200] });
+    assert.equal(api.received.filter((r) => r.method === 'POST' && r.url.includes('/reviews')).length, 3);
+    assert.match(publishedSummary(api), /2 inline \+ 0 already reported/);
+    assert.deepEqual(parseCheckpoint(publishedSummary(api)), { head: 'c'.repeat(40), base: 'd'.repeat(40) });
+  }
+});
+
+test('partial delivery keeps confirmed counts, fails nonzero, and withholds the new checkpoint', async (t) => {
+  const api = await fixturePoster(t, reportData([finding(), finding({ path: 'other.py' })]),
+    { inlineResponses: [422, 200, 500] }, {}, true);
+  assert.match(publishedSummary(api), /1 inline \+ 0 already reported \+ 0 summary-only \+ 1 unplaced = 2 admitted/);
+  assert.equal(parseCheckpoint(publishedSummary(api)), null);
+});
+
+test('uncertain outcomes stop later batches while preserving previously confirmed posts', async (t) => {
+  const comments = Array.from({ length: 101 }, (_, index) => finding({ path: `src/${index}.py` }));
+  const api = await fixturePoster(t, reportData(comments), { inlineResponses: [200, 500] }, {}, true);
+  assert.equal(api.received.filter((r) => r.method === 'POST' && r.url.includes('/reviews')).length, 2);
+  assert.match(publishedSummary(api), /50 inline \+ 0 already reported \+ 0 summary-only \+ 51 unplaced = 101 admitted/);
+  assert.equal(parseCheckpoint(publishedSummary(api)), null);
+});
+
+test('summary-only routing remains honest and does not pretend to post inline findings', async (t) => {
+  const api = await fixturePoster(t, reportData([finding({ severity: 'low' })]), {}, { OCR_MAX_NITS: '0' });
+  assert.match(publishedSummary(api), /0 inline \+ 0 already reported \+ 1 summary-only \+ 0 unplaced = 1 admitted/);
+  assert.equal(api.received.some((r) => r.method === 'POST' && r.url.includes('/reviews')), false);
+  assert.deepEqual(parseCheckpoint(publishedSummary(api)), { head: 'c'.repeat(40), base: 'd'.repeat(40) });
+});
+
+test('Gitea sticky publication requires the exact configured login and ignores human markers', async (t) => {
+  for (const [login, owned] of [['human', false], ['alice', true], [undefined, false]]) {
+    const api = await mockGithub(null, { issuePages: [[{
+      id: 9, body: MARKER, user: { login },
+    }]] });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-gitea-owner-'));
+    t.after(() => { api.server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+    const file = path.join(dir, 'result.json');
+    fs.writeFileSync(file, JSON.stringify(reportData([])));
+    await postWith(api.url, [file], { GIT_PROVIDER: 'gitea', GITEA_API_URL: api.url,
+      GITEA_BOT_LOGIN: 'alice', OCR_INCREMENTAL: 'false' });
+    assert.equal(api.received.some((r) => r.method === 'PATCH'), owned);
+    assert.equal(api.received.some((r) => r.method === 'POST' && r.url.includes('/issues/')), !owned);
+  }
+  const api = await mockGithub(null);
+  t.after(() => api.server.close());
+  await assert.rejects(postWith(api.url, ['unused.json'], {
+    GIT_PROVIDER: 'gitea', GITEA_API_URL: api.url, GITEA_BOT_LOGIN: '',
+  }));
+  assert.deepEqual(api.received.map((r) => r.url), ['/user'], 'identity is resolved before reading the result');
+});
+
+test('native is the default; CLI flags override environment and invalid styles make no API calls', async (t) => {
+  const native = await fixturePoster(t, reportData(), {}, { OCR_REPORT_STYLE: undefined });
+  const text = publishedSummary(native);
+  assert.match(text, /### 🤖 OpenCodeReview/);
+  assert.equal((text.match(/^Reviewed /gm) || []).length, 1);
+  assert.doesNotMatch(text, /Reviewed head:|Behavior walkthrough:|\| Severity \||already reported|admitted\.|Tests\/builds:|Evidence: model analysis/);
+  assert.match(JSON.parse(native.received.find((r) => r.url.endsWith('/reviews')).body).comments[0].body, /^Important — /);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-styles-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.json');
+  fs.writeFileSync(file, JSON.stringify(reportData()));
+  for (const [args, env, extended] of [
+    [['--extended', file], 'native', true], [['--native', file], 'extended', false],
+  ]) {
+    const api = await mockGithub(null);
+    t.after(() => api.server.close());
+    await postWith(api.url, args, { OCR_REPORT_STYLE: env });
+    assert.equal(publishedSummary(api).includes('Reviewed head:'), extended);
+  }
+  for (const [args, style] of [[[file], 'invalid'], [['--typo', file], 'native'],
+    [['--native', '--extended', file], 'native']]) {
+    const api = await mockGithub(null);
+    t.after(() => api.server.close());
+    await assert.rejects(postWith(api.url, args, { OCR_REPORT_STYLE: style }));
+    assert.equal(api.received.length, 0);
+  }
+});
+
+test('native carry-forward keeps the historical presentation', async (t) => {
+  const api = await mockGithub(`${MARKER}\n### 🤖 OpenCodeReview\n\nReviewed 2 file(s)\n<!-- ocr-round: 1 -->`);
+  t.after(() => api.server.close());
+  await postWith(api.url, ['--carry-forward'], { OCR_REPORT_STYLE: '' });
+  assert.match(publishedSummary(api), /carried forward/);
+  assert.doesNotMatch(publishedSummary(api), /Reviewed head:|Requested head:|Range:|Status: \*\*Carried/);
+});
+
+test('historical native bodies dedupe across styles without accepting anchor-only matches', async (t) => {
+  const own = { path: 'src/a.py', line: 3, body: `Important — ${finding().content}`,
+    user: { type: 'Bot', login: 'bot[bot]' }, performed_via_github_app: { id: 77 } };
+  for (const style of ['native', 'extended']) {
+    const api = await fixturePoster(t, reportData([finding(), finding({ content: 'distinct defect' })]),
+      { reviewPages: [[own]] }, { OCR_REPORT_STYLE: style });
+    if (style === 'extended') assert.match(publishedSummary(api), /1 inline \+ 1 already reported/);
+    assert.equal(api.received.filter((r) => r.method === 'POST' && r.url.endsWith('/reviews')).length, 1);
+    assert.equal(JSON.parse(api.received.find((r) => r.method === 'POST' && r.url.endsWith('/reviews')).body).comments.length, 1);
+  }
+});
+
+test('Gitea resolves authenticated identity when unset and admits only that summary author', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-auto-login-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.json');
+  fs.writeFileSync(file, JSON.stringify(reportData([])));
+  for (const [options, succeeds] of [
+    [{ issuePages: [[{ id: 8, body: MARKER, user: { login: 'human' } },
+      { id: 9, body: MARKER, user: { login: 'alice' } }]] }, true],
+    [{ userStatus: 503 }, false], [{ authenticatedLogin: '../secret' }, false],
+  ]) {
+    const remote = await mockGithub(null, options);
+    t.after(() => remote.server.close());
+    const action = postWith(remote.url, [file], { GIT_PROVIDER: 'gitea', GITEA_API_URL: remote.url,
+      GITEA_BOT_LOGIN: '' });
+    if (succeeds) {
+      await action;
+      assert.equal(remote.received[0].url, '/user');
+      assert.equal(remote.received.find((r) => r.method === 'PATCH').url, '/repos/o/r/issues/comments/9');
+    } else {
+      await assert.rejects(action, (error) => !/private provider exception/.test(error.stderr));
+      assert.deepEqual(remote.received.map((r) => r.url), ['/user']);
+    }
+  }
+});
+
+test('native projection omits analysis entirely and emits skip/failure notices only once', () => {
+  assert.equal(formatSeverityPrefix('high'), 'Important — ');
+  assert.equal(formatSeverityPrefix('low'), 'Nit — ');
+  const item = finding({ suggestion_code: 'validate(path)' });
+  const nativeBody = formatCommentBody(item);
+  assert.match(nativeBody, /^Important — /);
+  assert.match(nativeBody, /```suggestion\nvalidate\(path\)\n```/);
+  assert.match(nativeBody, /<!-- ocr-finding: [0-9a-f]{64} -->/);
+  assert.doesNotMatch(nativeBody, /\*\*Code evidence\*\*|Evidence: model analysis/);
+  const extendedBody = formatCommentBody(item, { style: 'extended' });
+  assert.match(extendedBody, /\*\*Code evidence\*\*/);
+  assert.match(extendedBody, /_Evidence: model analysis; execution not demonstrated\._/);
+  const data = analysisData();
+  Object.defineProperty(data, 'analysis_meta', { get() { throw new Error('native must not inspect analysis'); } });
+  const text = formatSummary({ data, admitted: [], style: 'native' });
+  assert.equal((text.match(/^Reviewed /gm) || []).length, 1);
+  assert.doesNotMatch(text, /Behavior walkthrough:|Rejects|already reported|Tests\/builds:|\| Severity \|/);
+  for (const [status, notice] of [['skipped', /No reviewable code changes/g],
+    ['failed', /Review could not complete\./g]]) {
+    const body = formatSummary({ data: reportData([], { status, message: 'private provider exception' }), style: 'native' });
+    assert.equal((body.match(notice) || []).length, 1);
+    assert.doesNotMatch(body, /private provider exception/);
+  }
+});
+
+test('native publication failures retain finite warnings and evidence without an advanced marker', async (t) => {
+  for (const options of [{ discoveryStatus: 503 }, { inlineResponses: [500] }]) {
+    const api = await fixturePoster(t, reportData(), options, { OCR_REPORT_STYLE: '' }, true);
+    const text = publishedSummary(api);
+    assert.match(text, /Inline publication incomplete/);
+    assert.match(text, /Findings the reviewer could not place inline/);
+    assert.match(text, /load\(""\)/);
+    assert.equal(parseCheckpoint(text), null);
+    assert.doesNotMatch(text, /already reported|admitted\.|Behavior walkthrough:|private provider exception/);
+  }
 });

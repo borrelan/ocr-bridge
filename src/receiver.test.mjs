@@ -9,7 +9,7 @@ import {
   verifySignature,
   verifyGiteaSignature,
   parseCommand,
-  buildJob,
+  buildReviewJob as buildJob,
   buildBackground,
   BACKGROUND_LIMIT,
   parseCheckpoint,
@@ -19,7 +19,67 @@ import {
   resetSecrets,
   createServer,
   parseGithubApp,
+  config,
+  createRunner,
+  lastCheckpoint,
 } from './receiver.mjs';
+import { KubernetesRunner } from './kubernetes-runner.mjs';
+
+process.env.OCR_ALLOWED_OWNERS = 'o,acme';
+
+test('upstream defaults select Kubernetes without Docker or NFS configuration', async () => {
+  const keys = ['OCR_RUNNER', 'OCR_DATA_ROOT', 'PORT', 'OCR_HOST', 'OCR_PROVIDERS',
+    'OCR_CONCURRENCY', 'OCR_JOB_DEADLINE_SECONDS'];
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  try {
+    for (const key of keys) delete process.env[key];
+    const cfg = config();
+    assert.equal(cfg.runner, 'kubernetes');
+    assert.equal(cfg.port, 8080);
+    assert.equal(cfg.host, '0.0.0.0');
+    assert.equal(cfg.concurrency, '8');
+    assert.equal(cfg.deadlineSeconds, 1800);
+    assert.deepEqual(cfg.providers, ['github', 'gitea']);
+    assert.ok(await createRunner(cfg) instanceof KubernetesRunner);
+    process.env.OCR_RUNNER = 'docker';
+    assert.equal(config().host, '127.0.0.1');
+    process.env.OCR_RUNNER = 'unrecognized';
+    assert.throws(config, /Unsupported OCR_RUNNER/);
+  } finally {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+});
+
+test('checkpoint discovery admits only owned App summaries and requires complete pagination', async (t) => {
+  const head = 'a'.repeat(40), base = 'b'.repeat(40);
+  const body = `<!-- ocr-summary -->\n<!-- ocr-checkpoint: ${head} base=${base} -->`;
+  const human = { body, user: { type: 'User', login: 'human' } };
+  const foreign = { body, user: { type: 'Bot', login: 'reviewer[bot]' }, performed_via_github_app: { id: 99 } };
+  const owned = { body, user: { type: 'Bot', login: 'reviewer[bot]' }, performed_via_github_app: { id: 7 } };
+  let mode = 'forged';
+  const pages = [];
+  const api = http.createServer((req, res) => {
+    const page = Number(new URL(req.url, 'http://localhost').searchParams.get('page'));
+    pages.push(page);
+    res.setHeader('Content-Type', 'application/json');
+    if (mode === 'forged') return res.end(JSON.stringify([human, foreign]));
+    if (page === 1) return res.end(JSON.stringify(Array.from({ length: 100 }, () => human)));
+    if (mode === 'broken') { res.statusCode = 503; return res.end('{}'); }
+    return res.end(JSON.stringify([owned]));
+  });
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+  t.after(() => { api.closeAllConnections(); api.close(); });
+  const cfg = { gh: `http://127.0.0.1:${api.address().port}`, appId: 7, botLogin: 'reviewer[bot]' };
+  assert.equal(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), null);
+  mode = 'owned'; pages.length = 0;
+  assert.deepEqual(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), { head, base });
+  assert.deepEqual(pages, [1, 2]);
+  mode = 'broken';
+  assert.equal(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), null);
+});
 
 test('webhook signature verification', () => {
   const secret = 's3cret';
@@ -96,12 +156,13 @@ test('job spec: webhook dedupe name vs manual suffix, env contract', () => {
     include: '**/*.gd',
     deadlineSeconds: 1800,
   };
-  const base = { repo: 'o/r', pr: 7, base: 'main', head: 'abcdef1234', token: 't', cfg };
+  const base = { repo: 'o/r', pr: 7, base: 'main', head: 'abcdef1234'.padEnd(40, '0'), token: 't', cfg };
 
   const webhook = buildJob({ ...base, now: 1000 });
-  assert.equal(webhook.metadata.name, 'ocr-o-r-7-abcdef1');
-  assert.equal(webhook.metadata.namespace, 'ocr');
-  assert.equal(webhook.spec.backoffLimit, 0);
+  assert.match(webhook.name, /^ocr-o-r-7-[a-f0-9]{24}$/);
+  assert.equal(webhook.repo, 'o/r');
+  assert.equal(webhook.pr, 7);
+  assert.equal(JSON.stringify(webhook).includes('GIT_TOKEN'), false);
 
   const manual = buildJob({
     ...base,
@@ -111,10 +172,10 @@ test('job spec: webhook dedupe name vs manual suffix, env contract', () => {
     prBody: 'Closes #1',
     now: 1000,
   });
-  assert.match(manual.metadata.name, /^ocr-o-r-7-abcdef1-/);
+  assert.match(manual.name, /^ocr-o-r-7-[a-f0-9]{24}-/);
 
   const env = Object.fromEntries(
-    manual.spec.template.spec.containers[0].env.map((item) => [item.name, item.value]),
+    manual.env.map((item) => [item.name, item.value]),
   );
   assert.equal(env.OCR_INSTRUCTION, 'focus');
   assert.equal(env.OCR_BACKGROUND, 'feat: tighten review\n\nCloses #1');
@@ -123,9 +184,9 @@ test('job spec: webhook dedupe name vs manual suffix, env contract', () => {
   assert.equal(env.OCR_INCREMENTAL, 'true');
   assert.equal(env.OCR_INCLUDE, '**/*.gd');
   assert.equal(env.OCR_NO_UPDATE, '1');
-  const tokenRef = manual.spec.template.spec.containers[0].env
+  const tokenRef = manual.env
     .find((item) => item.name === 'OCR_LLM_TOKEN');
-  assert.deepEqual(tokenRef.valueFrom.secretKeyRef, { name: 'ocr-llm', key: 'token' });
+  assert.equal(tokenRef, undefined, 'credentials resolved at execution, not stored in queue');
 });
 
 test('job spec: gitea provider wires clone host and api env', () => {
@@ -150,11 +211,11 @@ test('job spec: gitea provider wires clone host and api env', () => {
     giteaBotLogin: 'alice',
   };
   const job = buildJob({
-    repo: 'acme/widgets', pr: 3, base: 'main', head: 'abcdef1234',
+    repo: 'acme/widgets', pr: 3, base: 'main', head: 'abcdef1234'.padEnd(40, '0'),
     token: 'pat', provider: 'gitea', cfg, now: 1000,
   });
   const env = Object.fromEntries(
-    job.spec.template.spec.containers[0].env.map((item) => [item.name, item.value]),
+    job.env.map((item) => [item.name, item.value]),
   );
   assert.equal(env.GIT_PROVIDER, 'gitea');
   assert.equal(env.GIT_SCHEME, 'http');
@@ -162,7 +223,7 @@ test('job spec: gitea provider wires clone host and api env', () => {
   assert.equal(env.GIT_AUTH_USER, 'oauth2');
   assert.equal(env.GITEA_API_URL, cfg.giteaApiUrl);
   assert.equal(env.GITEA_BOT_LOGIN, 'alice');
-  assert.equal(env.GIT_TOKEN, 'pat');
+  assert.equal(env.GIT_TOKEN, undefined);
 });
 
 test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async () => {
@@ -181,26 +242,11 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
       return json(200, { permission, role_name: permission });
     }
     if (req.url.includes('/pulls/9')) {
-      return json(200, { number: 9, title: 'fix: gitea hook', base: { ref: 'main' }, head: { sha: 'beef1234' }, body: 'Closes #8' });
+      return json(200, { number: 9, title: 'fix: gitea hook', base: { ref: 'main' }, head: { sha: 'beef1234'.padEnd(40, '0') }, body: 'Closes #8' });
     }
     return json(404, { message: 'not found' });
   });
-  const k8s = http.createServer((req, res) => {
-    if (req.method === 'GET') {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end('{"message":"not found"}');
-      return;
-    }
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', () => {
-      jobs.push(JSON.parse(body));
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end('{}');
-    });
-  });
   await new Promise((resolve) => gitea.listen(0, '127.0.0.1', resolve));
-  await new Promise((resolve) => k8s.listen(0, '127.0.0.1', resolve));
 
   Object.assign(process.env, {
     GITEA_API_URL: `http://127.0.0.1:${gitea.address().port}/api/v1`,
@@ -208,8 +254,6 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
     GITEA_WEBHOOK_SECRET: 'gwhsec',
     GITEA_BOT_LOGIN: 'alice',
     OCR_PROVIDERS: 'github,gitea',
-    KUBERNETES_API_URL: `http://127.0.0.1:${k8s.address().port}`,
-    KUBERNETES_TOKEN_PATH: tokenPath,
     OCR_NAMESPACE: 'ocr',
     OCR_JOB_IMAGE: 'img',
     OCR_LLM_URL: 'http://gw/v1',
@@ -221,7 +265,10 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
   resetSecrets();
   resetMetrics();
 
-  const receiver = createServer();
+  const receiver = createServer({ runner: {
+    enqueue: async (job) => { jobs.push(job); return { created: true, name: job.name }; },
+    inFlight: async () => false,
+  } });
   await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
   const send = async (event, payload) => {
     const raw = JSON.stringify(payload);
@@ -243,7 +290,7 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
     action: 'synchronized',
     number: 9,
     repository: { full_name: 'acme/widgets' },
-    pull_request: { base: { ref: 'main' }, head: { sha: 'beef1234' }, body: 'x', draft: false },
+    pull_request: { base: { ref: 'main' }, head: { sha: 'beef1234'.padEnd(40, '0') }, body: 'x', draft: false },
   });
   assert.equal(synced.status, 202);
 
@@ -268,15 +315,14 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
   }
   receiver.close();
   gitea.close();
-  k8s.close();
 
   assert.equal(jobs.length, 2, 'one sync job + one trusted manual job');
-  assert.equal(jobs[0].metadata.name, 'ocr-acme-widgets-9-beef123');
+  assert.match(jobs[0].name, /^ocr-acme-widgets-9-[a-f0-9]{24}$/);
   const env = Object.fromEntries(
-    jobs[1].spec.template.spec.containers[0].env.map((item) => [item.name, item.value]),
+    jobs[1].env.map((item) => [item.name, item.value]),
   );
   assert.equal(env.GIT_PROVIDER, 'gitea');
-  assert.equal(env.GIT_TOKEN, 'pat');
+  assert.equal(env.GIT_TOKEN, undefined);
   assert.equal(env.OCR_BACKGROUND, 'fix: gitea hook\n\nCloses #8');
 });
 
@@ -324,17 +370,17 @@ test('checkpoint: parse from the sticky summary and forward to the Job', () => {
     deadlineSeconds: 3600,
   };
   const withCheckpoint = buildJob({
-    repo: 'o/r', pr: 1, base: 'main', head: 'abcdef1234', token: 't', cfg,
+    repo: 'o/r', pr: 1, base: 'main', head: 'abcdef1234'.padEnd(40, '0'), token: 't', cfg,
     checkpoint: { head: 'abc1234', base: 'def5678' },
   });
   const env = Object.fromEntries(
-    withCheckpoint.spec.template.spec.containers[0].env.map((item) => [item.name, item.value]),
+    withCheckpoint.env.map((item) => [item.name, item.value]),
   );
   assert.equal(env.CHECKPOINT_SHA, 'abc1234');
   assert.equal(env.CHECKPOINT_BASE_SHA, 'def5678');
 
-  const plain = buildJob({ repo: 'o/r', pr: 1, base: 'main', head: 'abcdef1234', token: 't', cfg });
-  const names = plain.spec.template.spec.containers[0].env.map((item) => item.name);
+  const plain = buildJob({ repo: 'o/r', pr: 1, base: 'main', head: 'abcdef1234'.padEnd(40, '0'), token: 't', cfg });
+  const names = plain.env.map((item) => item.name);
   assert.ok(!names.includes('CHECKPOINT_SHA'));
 });
 
@@ -371,18 +417,18 @@ test('job spec: review tuning knobs are forwarded when set', () => {
   Object.assign(process.env, keys);
   try {
     const job = buildJob({
-      repo: 'o/r', pr: 1, base: 'main', head: 'abcdef1234', token: 't', cfg,
+      repo: 'o/r', pr: 1, base: 'main', head: 'abcdef1234'.padEnd(40, '0'), token: 't', cfg,
     });
     const env = Object.fromEntries(
-      job.spec.template.spec.containers[0].env.map((item) => [item.name, item.value]),
+      job.env.map((item) => [item.name, item.value]),
     );
     for (const [key, value] of Object.entries(keys)) assert.equal(env[key], value);
   } finally {
     for (const key of Object.keys(keys)) delete process.env[key];
   }
 
-  const plain = buildJob({ repo: 'o/r', pr: 1, base: 'main', head: 'abcdef1234', token: 't', cfg });
-  const names = plain.spec.template.spec.containers[0].env.map((item) => item.name);
+  const plain = buildJob({ repo: 'o/r', pr: 1, base: 'main', head: 'abcdef1234'.padEnd(40, '0'), token: 't', cfg });
+  const names = plain.env.map((item) => item.name);
   for (const key of Object.keys(keys)) assert.ok(!names.includes(key), `${key} must be absent`);
 });
 
@@ -393,7 +439,7 @@ test('metrics render', () => {
   assert.match(text, /# TYPE ocr_reviews_total counter/);
 });
 
-test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async () => {
+test('webhook -> Job end to end (mock GitHub + bounded runner)', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-recv-'));
   const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const keyPath = path.join(dir, 'key.pem');
@@ -414,30 +460,13 @@ test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async () => {
       return json(404, { message: 'not found' });
     });
   });
-  const k8s = http.createServer((req, res) => {
-    if (req.method === 'GET') {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end('{"message":"not found"}');
-      return;
-    }
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', () => {
-      jobs.push(JSON.parse(body));
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end('{}');
-    });
-  });
   await new Promise((resolve) => github.listen(0, '127.0.0.1', resolve));
-  await new Promise((resolve) => k8s.listen(0, '127.0.0.1', resolve));
 
   Object.assign(process.env, {
     GITHUB_APP_ID: '1',
     GITHUB_WEBHOOK_SECRET: 'whsec',
     GITHUB_APP_PRIVATE_KEY_PATH: keyPath,
     GITHUB_API_URL: `http://127.0.0.1:${github.address().port}`,
-    KUBERNETES_API_URL: `http://127.0.0.1:${k8s.address().port}`,
-    KUBERNETES_TOKEN_PATH: tokenPath,
     OCR_NAMESPACE: 'ocr',
     OCR_JOB_IMAGE: 'img',
     OCR_LLM_URL: 'http://gw/v1',
@@ -453,7 +482,10 @@ test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async () => {
   resetSecrets();
   resetMetrics();
 
-  const receiver = createServer();
+  const receiver = createServer({ runner: {
+    enqueue: async (job) => { jobs.push(job); return { created: true, name: job.name }; },
+    inFlight: async () => false,
+  } });
   await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
 
   const payload = JSON.stringify({
@@ -463,7 +495,7 @@ test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async () => {
     pull_request: {
       title: 'Fix the thing',
       base: { ref: 'main' },
-      head: { sha: 'abcdef1234' },
+      head: { sha: 'abcdef1234'.padEnd(40, '0') },
       body: 'Closes #1',
       draft: false,
     },
@@ -485,19 +517,57 @@ test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async () => {
   }
   receiver.close();
   github.close();
-  k8s.close();
 
   assert.equal(jobs.length, 1, 'created exactly one Job');
   const job = jobs[0];
-  assert.equal(job.metadata.name, 'ocr-o-r-7-abcdef1');
+  assert.match(job.name, /^ocr-o-r-7-[a-f0-9]{24}$/);
   const env = Object.fromEntries(
-    job.spec.template.spec.containers[0].env.map((item) => [item.name, item.value]),
+    job.env.map((item) => [item.name, item.value]),
   );
-  assert.equal(env.GIT_TOKEN, 'inst-token');
+  assert.equal(env.GIT_TOKEN, undefined);
   assert.equal(env.REPO, 'o/r');
   assert.equal(env.PR_NUMBER, '7');
   assert.equal(env.BASE_REF, 'main');
-  assert.equal(env.HEAD_SHA, 'abcdef1234');
+  assert.equal(env.HEAD_SHA, 'abcdef1234'.padEnd(40, '0'));
   assert.equal(env.OCR_BACKGROUND, 'Fix the thing\n\nCloses #1');
 });
 
+
+// Boundary regressions: malformed requests must not become accepted work.
+test('invalid signature, signed malformed JSON and failed enqueue are not acknowledged', async (t) => {
+  Object.assign(process.env, { GITHUB_APP_ID: '1', GITHUB_WEBHOOK_SECRET: 'whsec', OCR_PROVIDERS: 'github' });
+  resetSecrets();
+  let admitted = 0;
+  const receiver = createServer({ runner: { enqueue: async () => { admitted += 1; throw new Error('storage unavailable'); } } });
+  await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  t.after(() => receiver.close());
+  const send = async (raw, signature) => fetch(`http://127.0.0.1:${receiver.address().port}/webhook`, {
+    method: 'POST', headers: { 'x-github-event': 'pull_request', 'x-hub-signature-256': signature || `sha256=${crypto.createHmac('sha256', 'whsec').update(raw).digest('hex')}` }, body: raw,
+  });
+  assert.equal((await send('{}', 'sha256=bad')).status, 401);
+  assert.equal((await send('{')).status, 400);
+  assert.equal(admitted, 0);
+  const raw = JSON.stringify({ action: 'opened', number: 1, repository: { full_name: 'o/r' }, pull_request: { base: { ref: 'main' }, head: { sha: 'a'.repeat(40) } } });
+  assert.equal((await send(raw)).status, 503);
+  assert.equal(admitted, 1);
+});
+
+test('job identity resists truncated-SHA collisions and refuses unsafe metadata', () => {
+  const cfg = { llmUrl: 'http://localhost/v1', llmModel: 'model', concurrency: '2', maxNits: '3' };
+  const args = { repo: 'owner/repo', pr: 1, base: 'main', head: 'a'.repeat(40), cfg };
+  assert.notEqual(buildJob(args).name, buildJob({ ...args, head: 'a'.repeat(39) + 'b' }).name);
+  assert.throws(() => buildJob({ ...args, repo: '../outside' }));
+  assert.throws(() => buildJob({ ...args, head: 'not-a-commit' }));
+  assert.throws(() => buildJob({ ...args, pr: -1 }));
+  assert.equal(verifySignature('', Buffer.from('{}'), 'sha256=' + '0'.repeat(64)), false);
+});
+
+test('signed deliveries from an unadmitted repository never consume a worker', async (t) => {
+  Object.assign(process.env, { GITHUB_APP_ID: '1', GITHUB_WEBHOOK_SECRET: 'whsec', OCR_PROVIDERS: 'github' });
+  resetSecrets(); let jobs = 0;
+  const receiver = createServer({ runner: { enqueue: async () => { jobs += 1; } } });
+  await new Promise(r => receiver.listen(0, '127.0.0.1', r)); t.after(() => receiver.close());
+  const raw = JSON.stringify({ action: 'opened', number: 1, repository: { full_name: 'unadmitted/repo' }, pull_request: { base: { ref: 'main' }, head: { sha: 'a'.repeat(40) } } });
+  const result = await fetch(`http://127.0.0.1:${receiver.address().port}/webhook`, { method: 'POST', body: raw, headers: { 'x-github-event': 'pull_request', 'x-hub-signature-256': `sha256=${crypto.createHmac('sha256', 'whsec').update(raw).digest('hex')}` } });
+  assert.equal(result.status, 202); assert.equal(jobs, 0);
+});

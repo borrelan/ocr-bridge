@@ -2,7 +2,17 @@
 
 A small, self-hosted bridge that runs
 [OpenCodeReview](https://github.com/alibaba/open-code-review) on pull requests
-as **ephemeral Kubernetes Jobs**.
+as **ephemeral Kubernetes Jobs**, with optional **local Docker jobs** for hosts
+without a cluster. Kubernetes remains the default; existing Helm deployments
+keep their Job, service-account and Secret configuration.
+
+This fork is based on [hybridindie/ocr-bridge](https://github.com/hybridindie/ocr-bridge)
+at `6f963eb136144263bf5529e685bf7473766c3119`. Docker is an additive backend,
+selected explicitly with `OCR_RUNNER=docker`. See [local deployment](docs/local-deployment.md)
+and optional [extended review reports](docs/review-report.md). Native reporting
+remains the default; select `OCR_REPORT_STYLE=extended` or worker `--extended`
+for the richer report. Installation settings and credentials
+belong outside version control; only generic examples are published.
 
 It is a webhook receiver — not a GitHub Action — so it works with a **GitHub
 App** *or* **Gitea**, keeps long reviews off your CI runners, and talks to any
@@ -42,6 +52,7 @@ OpenAI-compatible LLM endpoint (vLLM, LiteLLM, MLflow AI Gateway, Ollama Cloud,
 ## Contents
 
 - [Quick start](#quick-start)
+- [Local Docker deployment](docs/local-deployment.md)
 - [GitHub App setup](docs/github-app.md)
 - [Gitea setup](docs/gitea.md)
 - [Configuration](#configuration)
@@ -52,18 +63,18 @@ OpenAI-compatible LLM endpoint (vLLM, LiteLLM, MLflow AI Gateway, Ollama Cloud,
 
 ## Quick start
 
-Requirements: Kubernetes, Helm 3, an OpenAI-compatible endpoint, and a Git host
+For the default Kubernetes backend: Kubernetes, Helm 3, an OpenAI-compatible endpoint, and a Git host
 webhook.
 
 ### 1. Build and publish the images
 
-Published defaults follow the chart version: `ocr-receiver:<chart>` and `ocr-job:<ocr-cli>-bridge<chart>` (for example `0.5.1` and `1.14.3-bridge0.5.1`), so a public build never shares a tag with a private build pushed to the same registry. Build your own with the commands below and set `image.*.repository`/`tag`.
+Published upstream defaults follow the chart version: `ocr-receiver:<chart>` and `ocr-job:<ocr-cli>-bridge<chart>`. This fork's worker pins OCR 1.14.9; build your own images and set both `image.*.repository` and `image.*.tag` rather than assuming the upstream registry contains this fork.
 
 ```bash
 podman build -t ghcr.io/you/ocr-receiver:0.5.1 -f Dockerfile.receiver .
-podman build -t ghcr.io/you/ocr-job:1.14.3-bridge0.5.1 -f Dockerfile.job .
+podman build -t ghcr.io/you/ocr-job:1.14.9-bridge0.5.1 -f Dockerfile.job .
 podman push ghcr.io/you/ocr-receiver:0.5.1
-podman push ghcr.io/you/ocr-job:1.14.3-bridge0.5.1
+podman push ghcr.io/you/ocr-job:1.14.9-bridge0.5.1
 ```
 
 `ocr-job` pins the CLI (`ARG OCR_VERSION`); bump the tag with it. Add
@@ -281,7 +292,7 @@ Operator.
 
 | Component | Tested |
 |---|---|
-| OpenCodeReview CLI | 1.14.3 (pinned in `Dockerfile.job`) |
+| OpenCodeReview CLI | 1.14.9 (pinned in `Dockerfile.job`) |
 | git (Job image) | ≥ 2.41, as OCR requires (`node:*-trixie-slim`; the build checks it) |
 | Kubernetes | 1.28+ (`batch/v1` Jobs, `ttlSecondsAfterFinished`) |
 | Gitea | 1.22+ / 28.x |

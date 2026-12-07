@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createSetupServer } from '../scripts/github-app-setup.mjs';
+
+test('manifest registration validates callback state and retains secrets privately without exposing them', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gitreview-app-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  let conversions = 0;
+  const api = http.createServer((req, res) => {
+    assert.equal(req.method, 'POST');
+    assert.match(req.url, /^\/app-manifests\/fixturecode123\/conversions$/);
+    conversions += 1;
+    res.writeHead(201, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ id: 123, slug: 'gitreview-fixture', pem: '-----BEGIN PRIVATE KEY-----\nfixture\n', webhook_secret: 'fixture-secret' }));
+  });
+  await new Promise((r) => api.listen(0, '127.0.0.1', r));
+  t.after(() => api.close());
+  const server = createSetupServer({ manifest: { name: 'GitReview' }, secretDir: path.join(root, 'secrets'), githubApi: `http://127.0.0.1:${api.address().port}` });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  assert.equal((await fetch(`${base}/callback?code=fixturecode123&state=wrong`)).status, 403);
+  assert.equal(conversions, 0);
+  const html = await (await fetch(base)).text();
+  const state = html.match(/state=([a-f0-9]{64})/)[1];
+  const callback = `${base}/callback?code=fixturecode123&state=${state}`;
+  const result = await fetch(callback);
+  assert.equal(result.status, 200);
+  const body = await result.text();
+  assert.doesNotMatch(body, /fixture-secret|BEGIN PRIVATE KEY/);
+  assert.equal(conversions, 1);
+  assert.equal((await fetch(callback)).status, 409);
+  const cfg = JSON.parse(await fs.readFile(path.join(root, 'secrets/app.json'), 'utf8'));
+  assert.equal(cfg.appId, '123');
+  assert.equal(cfg.botLogin, 'gitreview-fixture[bot]');
+  assert.equal(cfg.webhookSecret, 'fixture-secret');
+  assert.equal((await fs.stat(path.join(root, 'secrets/private-key.pem'))).mode & 0o777, 0o600);
+});

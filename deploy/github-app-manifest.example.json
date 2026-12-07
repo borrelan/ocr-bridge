@@ -1,0 +1,20 @@
+{
+  "name": "GitReview",
+  "url": "https://gitreview.example.com",
+  "hook_attributes": {
+    "url": "https://gitreview.example.com/webhook",
+    "active": true
+  },
+  "redirect_url": "http://127.0.0.1:8788/callback",
+  "public": true,
+  "default_permissions": {
+    "contents": "read",
+    "pull_requests": "write",
+    "issues": "write"
+  },
+  "default_events": [
+    "pull_request",
+    "issue_comment"
+  ],
+  "description": "Self-hosted OCR pull-request reviews with commit-bound reports and inline findings."
+}

@@ -1,0 +1,12 @@
+{
+  "ocr": {
+    "version": "1.14.9",
+    "url": "https://github.com/alibaba/open-code-review/releases/download/v1.14.9/opencodereview-linux-amd64",
+    "sha256": "0aa015188399050504beb5dff362f4ca1932e1a5fc3a035a98c8076a55130617"
+  },
+  "upstream": {
+    "repository": "hybridindie/ocr-bridge",
+    "revision": "6f963eb136144263bf5529e685bf7473766c3119"
+  },
+  "docker": "29.6.1"
+}

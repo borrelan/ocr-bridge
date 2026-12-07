@@ -9,7 +9,7 @@
 # git again.
 FROM node:24.22.1-trixie-slim
 
-ARG OCR_VERSION=1.14.3
+ARG OCR_VERSION=1.14.9
 ARG MIN_GIT_VERSION=2.41
 
 # Only git + CA roots are needed on top of the Node base: the CLI is an npm
@@ -28,6 +28,7 @@ ENV OCR_NO_UPDATE=1
 
 COPY src/run-review.sh /usr/local/bin/run-review.sh
 COPY src/post-review.mjs /usr/local/bin/post-review.mjs
+COPY src/comment-identity.mjs /usr/local/bin/comment-identity.mjs
 RUN chmod +x /usr/local/bin/run-review.sh
 
 # Optional stopgap, off by default: install git-shim.sh as /usr/local/bin/git

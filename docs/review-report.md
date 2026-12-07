@@ -1,0 +1,262 @@
+# Pull request review report contract
+
+`src/post-review.mjs` is the single report formatter and publisher. It consumes
+the existing OCR JSON result; it does not call an LLM, execute the reviewed
+repository's tests/builds, approve PRs, edit the PR description, or apply fixes.
+The optional extended GitHub presentation takes inspiration from [Cubic's documented summaries
+and incremental feedback](https://docs.cubic.dev/ai-review/key-features).
+Presentation parity does not establish review-engine accuracy.
+
+## Report style
+
+Native reporting is the default. `OCR_REPORT_STYLE=extended` opts into the
+enriched report; the only admitted styles are `native` and `extended`.
+
+```sh
+node src/post-review.mjs [--extended|--native] [--carry-forward|result.json]
+```
+
+A leading style flag overrides the environment for that invocation. With no
+flag, historical result-file and carry-forward invocations keep working. Invalid
+styles, unknown flags and extra arguments abort before any API requests. Native
+keeps the original header, one primary message or reviewed-count line, Important/
+Nit prefixes and basic coverage, warnings, full unplaced/deferred findings and
+checkpoint protections. It has no identity block, walkthrough, severity table,
+detailed accounting or evidence overview. Extended retains all enriched output,
+including Critical/High/Medium/Low GitHub prefixes. Both styles share one
+publication pipeline and the same ownership, escaping, fingerprints, uncertainty
+and checkpoint rules. Native carry-forward adds only the original rebase note
+and checkpoint; extended carry-forward also refreshes identity lines.
+
+The poster never calls an LLM. Native formatting needs no analysis payload.
+The parent runner owns enabling engine `--analysis` for extended mode unless
+`OCR_ANALYSIS=false`; a poster-only flag can display only analysis already
+present in the result.
+
+## Inputs and identity
+
+The runner supplies these existing/environment metadata fields:
+
+| Variable | Meaning |
+| --- | --- |
+| `OCR_REVIEWED_HEAD` | Actual fetched/reviewed commit; preferred for inline API `commit_id` |
+| `HEAD_SHA` | Requested webhook commit; displayed separately, never substituted as evidence of the actual review |
+| `OCR_BASE_SHA` | Actual base commit |
+| `OCR_FROM_REF` | Effective starting ref used by OCR |
+| `OCR_FROM_SHA` | Resolved starting commit; required to admit behavior analysis |
+| `OCR_REVIEW_MODE` | `full`, `incremental`, or `carried` |
+| `OCR_GITHUB_APP_ID` | Public positive numeric App ID used to establish comment ownership |
+| `OCR_BOT_LOGIN` | Exact REST bot login, including `[bot]`, for responses lacking App metadata |
+| `GITEA_BOT_LOGIN` | Exact Gitea account login; resolved through authenticated `/user` when unset |
+
+Missing report identity/range metadata is displayed as `unknown`. Behavior
+analysis requires full resolved commit identities, not a ref name or requested
+webhook head. The legacy
+inline transport may use `HEAD_SHA` when no actual reviewed head was supplied.
+The runner remains responsible for review range correctness and stale-worker
+fencing. The poster reports both identities if the requested and reviewed heads
+differ; it does not claim that they match.
+
+GitHub publication requires an App ID or configured bot login. A discovered
+comment is owned only when `user.type` is `Bot` and:
+
+- its `performed_via_github_app.id` matches `OCR_GITHUB_APP_ID`; or
+- that metadata is absent and `user.login` exactly matches `OCR_BOT_LOGIN`.
+
+A mismatched App ID cannot be overridden by a matching login. The poster imports
+`appId` and `ownedGithubComment` from `src/comment-identity.mjs`, the shared
+ownership boundary used by receiver checkpoint admission. Merely being a
+Bot, or copying a report marker, grants no ownership. Configure the login as
+well as the ID when the API omits App metadata. Gitea retains its existing
+provider authentication, comment discovery, body deduplication, legacy inline
+prefixes and severity routing; GitHub App requirements do not apply to it.
+Gitea sticky discovery and mutation both require the exact `GITEA_BOT_LOGIN`
+author and a standalone summary marker. Human, foreign and missing-author
+markers confer no mutation authority, including in carry-forward mode. When
+unset, authenticated `GET /user` must supply an ASCII account login of 1–255
+characters, starting with a letter/digit and containing only letters, digits,
+underscores, periods or hyphens. Invalid identity or endpoint failure aborts with
+a finite error before comment discovery or publication. Explicit configured
+login remains supported and avoids that lookup. This does not
+change the existing Gitea review-comments adapter or its position mapping.
+
+## Report state and coverage
+
+The extended summary includes actual/requested commit identities, range/mode,
+status, file count, a severity count table and delivery accounting. Its data comes from
+OCR JSON and actual poster outcomes, not inferred codebase validation.
+
+- **Failed:** JSON `status: failed`; public text is the finite failure notice.
+- **Partial:** JSON `status: partial` or nonempty `manifest.coverage.failed`.
+- **Skipped:** JSON `status: skipped` or the existing “no items were selected” message.
+- **Complete:** JSON `status: complete` or `success`, with an explicitly present,
+  empty `manifest.coverage.failed` array, and no failed/partial/skipped signal.
+- **Unknown:** missing/malformed coverage or an unrecognized success state.
+
+Complete means complete for the selected items. It does not mean every changed
+file, dependency, code path, test or build was validated. Excluded finding counts
+are not excluded-file counts; a skip does not invent an exclusion inventory.
+Coverage failures and producer warnings are shown separately. Diagnostic lists
+show ten entries plus the remaining count. Full finding fallback evidence is
+not truncated.
+
+The parent runner may publish a terminal failure using:
+
+```json
+{
+  "status": "failed",
+  "message": "Review could not complete",
+  "comments": [],
+  "warnings": [{
+    "code": "review_execution_failed",
+    "message": "Review execution failed; retained logs are available to the operator."
+  }],
+  "manifest": { "coverage": { "failed": [] } }
+}
+```
+
+This replaces the owned sticky summary, retains the prior model-round count,
+omits a checkpoint, and performs no thread resolution. The known failure code
+uses the fixed public message, even if its message field contains an exception.
+Other JSON warning/reason strings must already be safe producer diagnostics;
+private provider exceptions and retained NFS logs are not report inputs.
+
+## Finding and accounting rules
+
+Extended GitHub inline findings retain Critical/High/Medium/Low and category, the complete
+explanation, optional quoted code and optional suggestion. Every finding states
+that its evidence is model analysis and execution is not demonstrated. There is
+no calibrated confidence score or merge-safety claim.
+
+The extended behavior walkthrough admits only the public Markdown `analysis` field with
+`analysis_meta.schema_version: ocr.review-analysis/v2`. Its comparison `old`
+must equal `OCR_FROM_SHA`; comparison `head` must equal every supplied actual
+review identity (`OCR_REVIEWED_HEAD`, context `head`, JSON `head_sha` or JSON
+`context.head`). These identities must be full 40-character commit SHAs. A
+requested `HEAD_SHA` alone cannot qualify the analysis. Missing, mismatched,
+failed or unsupported analysis produces a finite unavailable explanation.
+
+Analysis execution is labeled Complete or Partial independently of core
+coverage. A partial analysis stopped by `token_budget` explicitly says so;
+`declared_completion` cannot override `execution_status`. Analysis is escaped
+through the same control-marker-safe Markdown boundary as findings, limited to
+20,000 source characters, and explicitly marked when truncated. `analysis_raw`,
+repository/artifact paths, observations, sessions and other analysis metadata
+are never projected into the report. A walkthrough is model analysis, not
+evidence of executed tests.
+
+Only Low is subject to the GitHub nits limit/first-round policy. Configured
+severity/category routing still moves findings into the summary. The existing
+unquoted-high/critical demotion policy remains opt-in and displays its original
+severity when applied. Invalid anchors and API-rejected inline comments retain
+their complete evidence/suggestion in the sticky summary and are counted as
+unplaced. A publication problem is visible independently of review coverage.
+
+For every invocation of `main`:
+
+```text
+raw input findings = excluded + duplicate input findings + admitted
+admitted = posted inline + already reported + summary-only + unplaced
+```
+
+Within a run, exact path/category/code/explanation identities collapse to the
+highest severity. Different explanations at the same snippet survive. Across
+pushes, suppression requires the same path, overlapping anchors, and a matching
+SHA-256 fingerprint of that identity plus severity. Escalation remains visible.
+Without matching fingerprints, only identical nonempty rendered bodies can
+match. Historical Important/Nit bodies without fingerprints may match their
+exact safe native rendering at an overlapping anchor, even after a style switch.
+New native/extended GitHub comments carry the same severity-sensitive fingerprint.
+Location alone never matches; this is conservative exact deduplication,
+not semantic root-cause recognition. Moved/rephrased findings may be repeated.
+
+## Persistence and ownership boundaries
+
+The existing `ocr-summary`, `ocr-round`, `ocr-checkpoint` and `ocr-carried`
+markers remain. Publisher-owned `ocr-finding` fingerprints are new. Model prose,
+paths, categories and metadata cannot emit HTML/control markers. Suggestions
+containing control comments are shown as escaped evidence rather than offered
+as commit-ready replacements. No formatter-generated metadata is trusted merely
+because it appears in a human/other-App comment.
+
+GitHub issue/review comments are read in pages of 100, up to 1,000 pages; an
+incomplete sticky lookup aborts publication. Failed dedupe discovery blocks
+inline publication, retains its findings as unplaced in the summary, adds a
+finite warning and causes a nonzero exit. Gitea nested comment discovery also
+fails closed rather than treating an incomplete collection as empty. Owned
+summary discovery is repeated before writing. The existing runner must serialize/fence publication per PR;
+GitHub comment creation is not an atomic compare-and-create operation. Parent
+integration must apply equivalent ownership/pagination to receiver checkpoint
+discovery, and forward identity/range variables into the worker.
+
+Only complete selected core coverage with every eligible inline finding confirmed
+posted or owned-existing can produce a new checkpoint. Intentionally routed or
+deferred nits remain explicitly counted as summary-only; this does not claim
+that they were posted inline. Failed, partial, skipped and unknown reviews omit
+it so the next review falls back to the full range. Inline placement, discovery
+or publication failure prevents advancement, even if some findings were posted,
+and exits nonzero after writing the summary. An existing checkpoint from the
+currently owned summary is retained on publication failure when core coverage
+is complete; it is never replaced by the attempted head. Terminal core failures
+still clear it.
+
+Network failures, invalid success responses and HTTP errors other than explicit
+400/422 rejection have uncertain publication outcomes. Such a batch is never
+replayed individually, remaining inline submission stops, and the summary warns
+that unconfirmed findings may already exist. Only a multi-finding batch rejected
+with HTTP 400/422 is split into individual submissions; a single submission is
+never blindly retried. Confirmed prior successes remain counted. API errors
+carry finite status messages and a numeric `status` property without response
+bodies, URLs or provider exception text. Operational publication warnings and
+CLI failures do not project raw exceptions.
+
+A patch-identical rebase carries the previous report forward, updates
+identity/checkpoint metadata and marks the report Carried without another model
+round. Inline fallback delivery does not change model coverage.
+
+Outdated-thread cleanup remains opt-in/report-only according to existing
+configuration. It only considers the verified bot's own threads. Every observed
+author must be that Bot, replies must be complete (`hasNextPage: false`), and a
+current finding must not cover the thread. Human replies, missing reply metadata
+or further reply pages prevent resolution. Outdated status is not presented as
+executed proof of a fix. Thread enumeration remains bounded to the first 100;
+skipping additional threads cannot authorize a mutation.
+
+## Validation and compatibility review
+
+Focused proof uses only loopback mock GitHub/Gitea APIs:
+
+```sh
+node --test src/post-review.test.mjs
+```
+
+The cases cover severity/routing, same-anchor distinct defects and escalation,
+admission/accounting, full fallback evidence, complete/partial/skipped/failed/
+unknown coverage, safe failure output, control-marker injection, owned summary
+updates, later-page discovery/deduplication, foreign Bots, login fallback,
+checkpoint/carry continuity and protected human/incomplete replies. Additional
+regressions cover qualified analysis, mismatched range withholding, partial
+analysis with complete core coverage, truncation/control markers, discovery 503,
+accepted-but-500/disconnected publication, 400/422 splitting, partial confirmed
+delivery and preservation of an owned prior checkpoint.
+All publication regressions stay in the existing cohesive poster test module
+and reuse its loopback API harness rather than introducing a second framework.
+Style regressions prove native defaults, exactly one primary reviewed/skip/failure
+notice, no extended overview in native mode, CLI precedence, invalid-style zero
+requests, legacy carry-forward, cross-style exact deduplication, authenticated
+Gitea identity resolution and retained native publication failure protections.
+
+Direct author self-review: ownership remains in the canonical poster; OCR JSON
+and existing markers are retained; the report/runner metadata boundary changes
+coherently. Compatibility is preserved for Gitea transport, routing, body
+deduplication and prefixes; failure handling coherently changes to fail closed.
+The owner chain is runner JSON/resolved identities → canonical poster projection
+→ shared ownership admission → review POST → owned sticky summary. The summary
+is the sole persisted checkpoint writer. No parallel formatter, runtime store or
+controller was introduced. Publication uses bounded batches and stops at
+uncertain outcomes; there is no new retry owner. A summary write itself can also
+have an uncertain remote outcome: the process fails nonzero and does not retry
+the write. Remote transactionality and per-PR fencing remain parent concerns.
+Parent receiver/runner wiring, concurrency fencing, independent review and the
+real GitHub App path remain integration proof owned by the parent. Mock passing
+counts are not deployment or independent product acceptance.

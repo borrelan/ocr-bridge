@@ -2,12 +2,15 @@
   "name": "ocr-bridge",
   "version": "0.5.1",
   "private": true,
-  "description": "Webhook bridge that runs OpenCodeReview on GitHub App and Gitea pull requests as ephemeral Kubernetes Jobs.",
+  "description": "OpenCodeReview webhook bridge with Kubernetes Jobs and optional local Docker execution",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "start": "node src/receiver.mjs",
-    "test": "node --test src/*.test.mjs"
+    "start:local": "node --env-file=.env.local src/receiver.mjs",
+    "test": "node --test src/*.test.mjs",
+    "app:setup": "node --env-file=.env.local scripts/github-app-setup.mjs",
+    "check:publication": "python3 scripts/check-publication.py"
   },
   "engines": {
     "node": ">=20"

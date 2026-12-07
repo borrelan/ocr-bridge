@@ -1,0 +1,11 @@
+**
+!Dockerfile.job
+!Dockerfile.receiver
+!src/
+!src/receiver.mjs
+!src/kubernetes-runner.mjs
+!src/comment-identity.mjs
+!src/local-runner.mjs
+!src/run-review.sh
+!src/post-review.mjs
+!src/git-shim.sh

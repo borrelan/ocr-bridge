@@ -1,0 +1,110 @@
+# Optional local Docker backend
+
+The upstream Kubernetes backend remains the default (`OCR_RUNNER=kubernetes`).
+Its Helm chart, Secret references, service accounts, Job limits, deduplication
+names, health endpoints and receiver port remain supported. Selecting Docker
+adds no requirement to an existing cluster installation. The native OCR CLI
+runs in the worker image for either backend; its model protocol is unchanged.
+
+## Configuration and startup
+
+Use an existing Linux Docker host with cgroup resource controls, Node 24 and an
+NFSv4 mount with remote locks enabled. Clone the source onto NFS. Copy
+`.env.example` to `.env.local`, restrict it to mode `0600`, and replace the generic
+values. Set `OCR_RUNNER=docker` explicitly. Exported environment values override
+Node's `.env.local` values. `npm start` preserves the original environment-only
+startup; `npm run start:local` loads `.env.local` (Node 20.6 or newer).
+
+`OCR_DATA_ROOT` must already exist on a mounted NFS filesystem. There is no local
+fallback: missing mounts or unsafe paths stop dispatch. Workspaces, OCR sessions,
+temporary files, results, durable queue records and redacted worker logs stay
+under that root. Docker layers and the immutable Node runtime use local storage;
+Docker overlay storage must not be placed on NFS.
+
+Configure `OCR_WORKER_UID` and `OCR_WORKER_GID` for the non-root worker identity.
+The receiver needs authority to provision its owned job directories for that
+identity and access the Docker socket. Run only one receiver per data root.
+The default worker limit is one active job (4 GiB RAM, 2 CPUs, 256 processes),
+with a bounded queue. These are separate from OCR's internal request concurrency.
+The Docker receiver binds loopback unless `OCR_HOST` is explicitly configured.
+
+```bash
+cp .env.example .env.local
+chmod 600 .env.local
+# Edit .env.local, including the actual NFS root, image and credential paths.
+docker build -f Dockerfile.job -t gitreview-ocr:1.14.9-local .
+npm run start:local
+```
+
+The image installs the pinned official OCR package. It does not require a private
+artifact directory or a custom fork of the OCR engine. Runtime self-updates are
+disabled. The receiver container image remains the upstream Kubernetes receiver;
+the local service runs the Node entrypoint directly with Docker CLI access.
+
+## Optional extended reports
+
+Native reporting remains the default (`OCR_REPORT_STYLE=native`). Set
+`OCR_REPORT_STYLE=extended` in `.env.local`, or pass `--extended` to the worker
+entrypoint, to enable the richer Cubic-inspired report. The same native OCR
+engine and findings feed both styles. Extended mode defaults to OCR’s existing
+`--analysis` stage for a behavior walkthrough; `OCR_ANALYSIS=false` explicitly
+disables that additional model work. Ownership, duplicate protection, delivery
+accounting and checkpoint safety remain common to both styles. The bridge flag
+is not a new flag added to the upstream OCR binary.
+
+## GitHub App and publication
+
+Set `GITREVIEW_PUBLIC_URL` and run `npm run app:setup`. The operator visits the
+helper's loopback URL, confirms the manifest at GitHub, and installs the App on
+selected repositories. The helper stores the one-time conversion, private key
+and App configuration in a protected configuration directory outside Git.
+Configure the returned paths in `.env.local`. `OCR_ALLOWED_OWNERS` or
+`OCR_ALLOWED_REPOSITORIES` must admit the intended installations before startup.
+
+Keep inference credentials in the protected file named by `OCR_LLM_TOKEN_PATH`.
+Never put credential values in this repository. Provider-specific non-secret
+headers can be set with `OCR_LLM_EXTRA_HEADERS` using the native CLI’s
+`key=value` format; unset means the bridge adds no custom header. `.env.local`, `.local/`, runtime
+artifacts, result corpora and install profiles are ignored. `.env.example` and
+`deploy/github-app-manifest.example.json` contain placeholders only. Before any
+public push, run `npm run check:publication`; the same check runs in CI and
+inspects both staged bytes and source candidates. A private deployment profile
+may retain non-secret environment settings and the exact source commit.
+
+Expose only `POST /webhook` through your TLS reverse proxy or tunnel. Keep
+`/metrics`, `/report` and the App setup helper private. No Kubernetes installation
+is involved in the Docker path. App confirmation, installation and tunnel
+credentials are operator-owned steps; source tests do not establish a live review.
+
+## Host preparation and recovery
+
+`scripts/prepare-host.sh --plan` validates an existing native Docker bundle and
+Node executable specified by environment. `--apply` copies that Node executable
+into the configured install prefix, installs the supplied service templates and
+activates the existing Docker runtime. It leaves the receiver disabled. It does
+not install packages or build images, and refuses unrelated existing daemon
+configuration. It is an optional helper, not a prerequisite when Docker and Node
+are already managed on the host.
+
+The local runner records queued and running work atomically. A receiver restart
+reattaches its labelled container rather than replaying the review. Missing
+containers or unverifiable outcomes are retained as ambiguous and require
+inspection of that same job; they are not automatic retries. Expired/cancelled
+jobs stop only the runner's labelled container. Never delete queue state to
+replay a publication whose outcome is unknown.
+
+## Adaptation map
+
+| Upstream capability | Treatment |
+|---|---|
+| Kubernetes Jobs, Helm, Secret references, native receiver image | Retained as the default backend |
+| Webhook HMAC, GitHub App and Gitea authorization | Shared; bounded request admission added |
+| Review input, base rules, native OCR CLI and Git checkout | Shared between both worker paths |
+| Local execution | Added Docker adapter with NFS state, bounds and restart recovery |
+| Incremental checkpoint | Retained with author/App ownership checks |
+| Findings and sticky report | Extended with owned publication and native behavior analysis |
+| Installation-specific addresses, models and secrets | Environment/private files; excluded from public source |
+
+Kubernetes compatibility tests use mock API endpoints. Actual cluster rollout,
+local container lifecycle proof and a live installed-App review are distinct
+qualification steps; consult the deployment's retained evidence for their status.

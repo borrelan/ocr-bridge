@@ -1,0 +1,470 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn, fork } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { LocalRunner } from './local-runner.mjs';
+
+const HEAD = 'a'.repeat(40);
+const credentials = { GIT_TOKEN: 'git-test-private/123', OCR_LLM_TOKEN: 'llm-test-private/456' };
+const job = (name, extra = {}) => ({
+  name, repo: 'owner/repo', pr: 7, head: HEAD,
+  env: [{ name: 'BASE_REF', value: 'main' }, { name: 'OCR_BACKGROUND', value: 'Title\n\nBody' }],
+  ...extra,
+});
+
+// An actual executable models Docker's private container store and exit/wait
+// protocol. The runner sees processes and files, not mocked scheduler methods.
+const fakeDocker = `#!${process.execPath} --
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+const root = process.env.FAKE_DOCKER_ROOT;
+const args = process.argv.slice(2);
+const [command] = args;
+const event = (type, data = {}) => fs.appendFileSync(path.join(root, 'events'), JSON.stringify({ type, args, ...data }) + '\\n');
+const files = () => fs.readdirSync(root).filter(n => n.endsWith('.container'));
+const read = file => JSON.parse(fs.readFileSync(file));
+const lookup = key => files().map(n => path.join(root, n)).find(f => { const c = read(f); return c.Id === key || c.Name === key; });
+const write = (file, c) => { fs.writeFileSync(file + '.new', JSON.stringify(c)); fs.renameSync(file + '.new', file); };
+const fail = text => { process.stderr.write(text); process.exit(1); };
+event(command);
+if (command === 'create') {
+  const name = args[args.indexOf('--name') + 1];
+  if (lookup(name)) fail('Conflict: container name in use');
+  const env = fs.readFileSync(0, 'utf8').trim().split('\\n').filter(Boolean);
+  const labels = {};
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--env') env.push(args[++i]);
+    else if (args[i] === '--label') { const v = args[++i]; const n = v.indexOf('='); labels[v.slice(0,n)] = v.slice(n+1); }
+  }
+  const c = { Name: name, Id: crypto.createHash('sha256').update(name).digest('hex'),
+    State: { Running: false, Status: 'created', ExitCode: 0 }, Config: { Env: env, Labels: labels } };
+  write(path.join(root, name + '.container'), c);
+  process.stdout.write(c.Id + '\\n');
+} else {
+  const file = lookup(args.at(-1));
+  if (!file) fail('Error: No such container: missing');
+  const c = read(file);
+  const env = Object.fromEntries(c.Config.Env.map(v => { const n = v.indexOf('='); return [v.slice(0,n), v.slice(n+1)]; }));
+  if (command === 'inspect') {
+    process.stdout.write([c.State, c.Config.Labels, c.Id, c.Config.Env].map(v => JSON.stringify(v)).join('\\n') + '\\n');
+  } else if (command === 'start') {
+    if (env.FAKE_START_FAIL === '1') fail('start failed');
+    c.State = { Running: true, Status: 'running', ExitCode: 0 }; write(file, c);
+    const running = files().map(n => read(path.join(root,n))).filter(v => v.State.Running).length;
+    event('running', { running });
+  }
+  if (command === 'start' || command === 'attach') {
+    process.stdout.write('review output ' + env.GIT_TOKEN?.slice(0, 5));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const destination = env.FAKE_SPLIT_STREAMS === '1' ? process.stderr : process.stdout;
+    destination.write((env.GIT_TOKEN?.slice(5) || '') + '\\n' + encodeURIComponent(env.OCR_LLM_TOKEN || '') + '\\n');
+    process.stderr.write(env.OCR_LLM_TOKEN || '');
+    if (env.FAKE_LARGE_LOG === '1') process.stdout.write('z'.repeat(9 * 1024 * 1024));
+    if (!c.State.Running) process.stdout.write(String(c.State.ExitCode) + '\\n');
+    else {
+      const finish = () => {
+        const current = read(file);
+        if (current.State.Running) {
+          current.State = { Running: false, Status: 'exited', ExitCode: Number(env.FAKE_EXIT || 0) };
+          write(file, current);
+        }
+        process.stdout.write(String(current.State.ExitCode) + '\\n');
+        watcher.close(); clearTimeout(timer);
+      };
+      const watcher = fs.watch(root, () => { if (fs.existsSync(file) && !read(file).State.Running) finish(); });
+      const timer = setTimeout(finish, Number(env.FAKE_HOLD_MS || 40));
+    }
+  } else if (command === 'stop' || command === 'kill') {
+    if (!(command === 'stop' && env.FAKE_IGNORE_STOP === '1')) {
+      c.State = { Running: false, Status: 'exited', ExitCode: command === 'stop' ? 143 : 137 }; write(file, c);
+    }
+  } else if (command === 'rm') fs.unlinkSync(file);
+  else if (!['inspect', 'start'].includes(command)) fail('unsupported command');
+}
+`;
+
+async function fixture(t, options = {}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ocr-local-runner-'));
+  const root = path.join(dir, 'nfs');
+  const daemon = path.join(dir, 'private-docker');
+  await fs.mkdir(root); await fs.mkdir(daemon);
+  const docker = path.join(dir, 'docker.mjs');
+  await fs.writeFile(docker, fakeDocker, { mode: 0o700 });
+  const runners = [], children = [];
+  const make = (overrides = {}) => {
+    const runner = new LocalRunner({ root, image: 'review:test', docker, requireNfs: false,
+      resolveEnv: async () => ({ ...credentials }),
+      spawn: (file, args, opts) => spawn(file, args, { ...opts, env: { ...process.env, ...opts.env, FAKE_DOCKER_ROOT: daemon } }),
+      ...options, ...overrides });
+    runners.push(runner); return runner;
+  };
+  t.after(async () => {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGKILL'); await exited;
+    }
+    await Promise.allSettled(runners.map(r => r.close()));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const read = async name => JSON.parse(await fs.readFile(path.join(root, 'state/jobs', name + '.json'), 'utf8'));
+  const events = async () => (await fs.readFile(path.join(daemon, 'events'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(JSON.parse);
+  return { dir, root, daemon, docker, make, read, events, children };
+}
+
+async function until(probe, message = 'observable condition', ms = 6000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const value = await probe();
+    if (value) return value;
+    await delay(10);
+  }
+  assert.fail('Timed out waiting for ' + message);
+}
+const settled = (f, name) => until(async () => {
+  const record = await f.read(name);
+  return ['succeeded', 'failed', 'ambiguous'].includes(record.status) && !record.cleanupPending && record;
+}, name + ' terminal metadata');
+
+test('enqueue acknowledges durable metadata; duplicates survive completion and restart', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  let release;
+  let calls = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const runner = f.make({ resolveEnv: async () => { calls++; await gate; return credentials; } });
+  await runner.init();
+  assert.deepEqual(await runner.enqueue(job('ocr-first')), { created: true, name: 'ocr-first' });
+  assert.equal((await f.read('ocr-first')).job.head, HEAD);
+  assert.equal(await runner.inFlight('owner/repo', 7, HEAD), true);
+  assert.deepEqual(await runner.enqueue(job('ocr-manual-1')), { created: false, name: 'ocr-first' });
+  release();
+  const first = await settled(f, 'ocr-first');
+  assert.equal(first.status, 'succeeded', JSON.stringify({ record: first, events: await f.events() }));
+  assert.equal(await runner.inFlight('owner/repo', 7, HEAD), false);
+  assert.deepEqual(await runner.enqueue(job('ocr-first')), { created: false, name: 'ocr-first' });
+  assert.equal(calls, 1);
+  await runner.close();
+  const next = f.make(); await next.init();
+  assert.equal((await next.enqueue(job('ocr-first'))).created, false);
+  assert.equal((await next.enqueue(job('ocr-manual-2'))).created, true);
+  await settled(f, 'ocr-manual-2');
+  assert.equal((await f.events()).filter(e => e.type === 'create').length, 2);
+});
+
+test('bounded queue, concurrent enqueue dedupe and one active worker', { timeout: 10000 }, async t => {
+  const f = await fixture(t, { maxQueued: 1 });
+  const runner = f.make(); await runner.init();
+  const first = job('ocr-one', { env: [{ name: 'FAKE_HOLD_MS', value: '400' }] });
+  const responses = await Promise.all(Array.from({ length: 5 }, () => runner.enqueue(first)));
+  assert.equal(responses.filter(r => r.created).length, 1);
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  await runner.enqueue(job('ocr-two', { pr: 8 }));
+  await assert.rejects(runner.enqueue(job('ocr-three', { pr: 9 })), /queue.*full/i);
+  await settled(f, 'ocr-one'); await settled(f, 'ocr-two');
+  const counts = (await f.events()).filter(e => e.type === 'running').map(e => e.running);
+  assert.deepEqual(counts, [1, 1]);
+});
+
+test('private stdin credentials, multiline public env, hardened mounts and redacted retained logs', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  await runner.enqueue(job('ocr-secure'));
+  assert.equal((await settled(f, 'ocr-secure')).status, 'succeeded');
+  const events = await f.events();
+  const args = events.find(e => e.type === 'create').args;
+  for (const value of ['--read-only', '--log-driver=none', '--network=host', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+    '--pids-limit=256', '--memory=4g', '--cpus=2', '--user=1000:1000']) assert.ok(args.includes(value), value);
+  assert.equal(args[args.indexOf('--env-file') + 1], '/dev/stdin');
+  assert.ok(args.includes('OCR_WORKDIR=/workspace/repo'));
+  assert.ok(args.includes('HOME=/tmp/ocr-home'));
+  assert.ok(args.includes('OCR_HOME=/tmp/ocr-home'));
+  assert.ok(args.includes('OCR_BACKGROUND=Title\n\nBody'));
+  const mounts = args.filter((v, i) => args[i - 1] === '--mount');
+  assert.equal(mounts.length, 2);
+  assert.ok(mounts.some(v => v.includes(path.join(f.root, 'workspaces/ocr-secure')) && v.includes('target=/workspace')));
+  assert.ok(mounts.some(v => v.includes(path.join(f.root, 'tmp/ocr-secure')) && v.includes('target=/tmp')));
+  const retained = (await fs.readFile(path.join(f.root, 'state/jobs/ocr-secure.json'), 'utf8'))
+    + (await fs.readFile(path.join(f.root, 'results/ocr-secure/review.log'), 'utf8')) + JSON.stringify(events);
+  for (const secret of Object.values(credentials)) {
+    assert.ok(!retained.includes(secret)); assert.ok(!retained.includes(encodeURIComponent(secret)));
+  }
+  assert.match(retained, /REDACTED/);
+  assert.ok(!events.some(e => e.type === 'logs'), 'Docker must never retain job output on local storage');
+  assert.equal((await fs.readdir(f.daemon)).filter(n => n.endsWith('.container')).length, 0);
+});
+
+test('configured worker can traverse owned parents and write both job mounts', { timeout: 30000 }, async t => {
+  const privileged = process.getuid() === 0;
+  const uid = privileged ? 967 : process.getuid();
+  const gid = privileged ? 967 : process.getgid();
+  const f = await fixture(t, { uid, gid });
+  // Only fixture ancestors are opened for this host-side UID probe. The real
+  // Docker worker sees the leaf bind mounts and never walks the host NFS root.
+  await fs.chmod(f.dir, 0o711); await fs.chmod(f.root, 0o711);
+  const sentinel = path.join(f.root, 'untouched'); await fs.mkdir(sentinel, { mode: 0o700 });
+  const before = await fs.stat(sentinel);
+  const runner = f.make(); await runner.init(); await runner.enqueue(job('ocr-permissions'));
+  assert.equal((await settled(f, 'ocr-permissions')).status, 'succeeded');
+  const leaves = ['workspaces', 'tmp'].map(dir => path.join(f.root, dir, 'ocr-permissions'));
+  for (const dir of leaves) {
+    const stat = await fs.lstat(dir);
+    assert.equal(stat.isDirectory(), true); assert.equal(stat.isSymbolicLink(), false);
+    assert.equal(stat.uid, uid); assert.equal(stat.gid, gid); assert.equal(stat.mode & 0o777, 0o700);
+    const parent = await fs.stat(path.dirname(dir));
+    assert.equal(parent.mode & 0o111, 0o111, 'mount parent permits traversal without listing');
+  }
+  const probe = spawn(process.execPath, ['--input-type=module', '-e',
+    'import fs from "node:fs"; for (const dir of process.argv.slice(1)) fs.writeFileSync(dir + "/worker-proof", "written");', ...leaves],
+  { uid, gid, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = ''; probe.stderr.on('data', buf => { stderr += buf; });
+  const code = await new Promise((resolve, reject) => { probe.once('error', reject); probe.once('close', resolve); });
+  assert.equal(code, 0, stderr);
+  for (const dir of leaves) assert.equal(await fs.readFile(path.join(dir, 'worker-proof'), 'utf8'), 'written');
+  const after = await fs.stat(sentinel);
+  assert.deepEqual([after.uid, after.gid, after.mode], [before.uid, before.gid, before.mode]);
+  if (privileged) assert.notEqual(uid, process.getuid(), 'root proof must use a different worker UID');
+});
+
+test('insufficient privilege for worker ownership fails before Docker create', { timeout: 10000, skip: process.getuid() === 0 }, async t => {
+  const f = await fixture(t, { uid: process.getuid() + 1, gid: process.getgid() });
+  const runner = f.make(); await runner.init(); await runner.enqueue(job('ocr-unowned'));
+  assert.equal((await settled(f, 'ocr-unowned')).status, 'failed');
+  assert.ok(!(await f.events()).some(e => e.type === 'create'));
+});
+
+test('a symlink or regular file cannot stand in for an owned job mount', { timeout: 10000 }, async t => {
+  for (const kind of ['symlink', 'file']) {
+    const f = await fixture(t); const runner = f.make(); await runner.init();
+    const target = path.join(f.dir, 'untouched'); await fs.mkdir(target);
+    const before = await fs.stat(target);
+    const leaf = path.join(f.root, 'workspaces/ocr-mount-type');
+    if (kind === 'symlink') await fs.symlink(target, leaf);
+    else await fs.writeFile(leaf, 'preserve');
+    await runner.enqueue(job('ocr-mount-type'));
+    assert.equal((await settled(f, 'ocr-mount-type')).status, 'failed');
+    assert.ok(!(await f.events()).some(e => e.type === 'create'));
+    const after = await fs.stat(target);
+    assert.deepEqual([after.uid, after.gid, after.mode], [before.uid, before.gid, before.mode]);
+  }
+});
+
+test('log output is bounded and tokens split across streams cannot leak', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  await runner.enqueue(job('ocr-large-log', { env: [
+    { name: 'FAKE_LARGE_LOG', value: '1' }, { name: 'FAKE_SPLIT_STREAMS', value: '1' },
+  ] }));
+  const result = await settled(f, 'ocr-large-log');
+  assert.equal(result.status, 'succeeded'); assert.equal(result.logTruncated, true);
+  const log = await fs.readFile(path.join(f.root, 'results/ocr-large-log/review.log'), 'utf8');
+  assert.ok(Buffer.byteLength(log) <= 8 * 1024 * 1024);
+  for (const token of Object.values(credentials)) assert.ok(!log.includes(token));
+});
+
+test('resolver cannot mutate durable input and launch-time checkpoints stay private', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make({ resolveEnv: async input => {
+    input.env.push({ name: 'GIT_TOKEN', value: credentials.GIT_TOKEN });
+    return { ...credentials, CHECKPOINT_SHA: 'b'.repeat(40) };
+  } });
+  await runner.init(); await runner.enqueue(job('ocr-resolver'));
+  const result = await settled(f, 'ocr-resolver');
+  assert.equal(result.status, 'succeeded');
+  const metadata = await fs.readFile(path.join(f.root, 'state/jobs/ocr-resolver.json'), 'utf8');
+  assert.ok(!metadata.includes(credentials.GIT_TOKEN));
+  assert.ok(!metadata.includes('CHECKPOINT_SHA'));
+  assert.ok(!(await f.events()).find(e => e.type === 'create').args.some(a => a.includes('CHECKPOINT_SHA')));
+});
+
+test('credential errors stay finite and log symlinks cannot redirect retained output', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const rejected = f.make({ resolveEnv: async () => { throw new Error(credentials.GIT_TOKEN); } });
+  await rejected.init(); await rejected.enqueue(job('ocr-credential-error'));
+  const result = await settled(f, 'ocr-credential-error');
+  assert.equal(result.status, 'failed'); assert.equal(result.reason, 'launch_preflight_failed');
+  assert.ok(!JSON.stringify(result).includes(credentials.GIT_TOKEN));
+  assert.ok(!(await f.events()).some(e => e.type === 'create'));
+  await rejected.close();
+  const target = path.join(f.dir, 'untouched'); await fs.writeFile(target, 'preserve');
+  await fs.mkdir(path.join(f.root, 'results/ocr-link'));
+  await fs.symlink(target, path.join(f.root, 'results/ocr-link/review.log'));
+  const runner = f.make(); await runner.init(); await runner.enqueue(job('ocr-link'));
+  assert.equal((await settled(f, 'ocr-link')).status, 'ambiguous');
+  assert.equal(await fs.readFile(target, 'utf8'), 'preserve');
+  assert.ok(!(await f.events()).some(e => e.type === 'start'));
+});
+
+test('invalid jobs, credential-bearing metadata and name collisions are refused', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  for (const bad of [job('../escape'), job('a'.repeat(64)), job('x', { repo: '../repo' }),
+    job('x', { pr: 0 }), job('x', { head: 'abc' }), job('x', { env: [{ name: 'GIT_TOKEN', value: 'secret' }] }),
+    job('x', { env: [{ name: 'LLM_TOKEN', value: 'secret' }] }),
+    job('x', { env: [{ name: 'BASE_REF', value: '--upload-pack=evil' }] }),
+    job('x', { env: [{ name: 'BASE_REF', value: 'a..b' }] }),
+    job('x', { env: [{ name: 'OCR_LLM_URL', value: 'http://user:pass@host/v1' }] }),
+    job('x', { env: [{ name: 'X', value: 'a\0b' }] }),
+    job('x', { env: [{ name: 'HEAD_SHA', value: 'b'.repeat(40) }] }),
+    job('x', { env: [{ name: 'HOME', value: '/etc' }] })]) {
+    await assert.rejects(runner.enqueue(bad), /invalid|secret|reserved|identity/i);
+  }
+  await runner.enqueue(job('ocr-collision'));
+  await assert.rejects(runner.enqueue(job('ocr-collision', { pr: 99 })), /collision/i);
+  await settled(f, 'ocr-collision');
+});
+
+test('NFS is checked before creating state and again before accepting jobs', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  let mounted = false;
+  const execFile = (_file, _args, _opts, cb) => { queueMicrotask(() => cb(null, mounted ? 'nfs4 rw,local_lock=none\n' : 'ext4 rw\n', '')); };
+  const missing = f.make({ requireNfs: true, execFile });
+  await assert.rejects(missing.init(), /NFS/i);
+  assert.deepEqual(await fs.readdir(f.root), []);
+  mounted = true;
+  const runner = f.make({ requireNfs: true, execFile }); await runner.init();
+  mounted = false;
+  await assert.rejects(runner.enqueue(job('ocr-missing-mount')), /NFS/i);
+  assert.deepEqual(await fs.readdir(path.join(f.root, 'state/jobs')), []);
+  mounted = true; await runner.close();
+});
+
+test('native exclusive lock refuses a second controller and persistent lock file permits restart', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  await assert.rejects(f.make().init(), /lock|owner/i);
+  await runner.close(); await runner.close();
+  const lock = path.join(f.root, 'state/runner.lock');
+  assert.equal((await fs.stat(lock)).isFile(), true);
+  const inode = (await fs.stat(lock)).ino;
+  const next = f.make(); await next.init(); await next.close();
+  assert.equal((await fs.stat(lock)).ino, inode, 'release never unlinks the shared lock inode');
+});
+
+test('NFS local-only locks are refused before state is created', { timeout: 10000 }, async t => {
+  for (const options of ['rw,nolock', 'rw,local_lock=all', 'rw,local_lock=flock']) {
+    const f = await fixture(t);
+    const runner = f.make({ requireNfs: true, execFile: (_f, _a, _o, cb) => cb(null, 'nfs4 ' + options, '') });
+    await assert.rejects(runner.init(), /remote locking/);
+    assert.deepEqual(await fs.readdir(f.root), []);
+  }
+});
+
+test('controller SIGKILL releases native lock and restart recovers without a new container', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const childFile = path.join(f.dir, 'controller.mjs');
+  const moduleUrl = new URL('./local-runner.mjs', import.meta.url).href;
+  await fs.writeFile(childFile, `import {LocalRunner} from ${JSON.stringify(moduleUrl)};
+const runner = new LocalRunner({root:process.env.FAKE_ROOT,image:'review:test',docker:process.env.FAKE_DOCKER,
+requireNfs:false,resolveEnv:async()=>(${JSON.stringify(credentials)})});
+await runner.init(); await runner.enqueue(JSON.parse(process.env.FAKE_JOB));
+await runner.enqueue(${JSON.stringify(job('ocr-after-crash', { pr: 8 }))});
+process.send('queued');
+`);
+  const child = fork(childFile, { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { ...process.env,
+    FAKE_ROOT: f.root, FAKE_DOCKER: f.docker, FAKE_DOCKER_ROOT: f.daemon,
+    FAKE_JOB: JSON.stringify(job('ocr-crash', { env: [{ name: 'FAKE_HOLD_MS', value: '1200' }] })) } });
+  f.children.push(child);
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  assert.equal((await f.read('ocr-after-crash')).status, 'queued');
+  const exited = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGKILL'); await exited;
+  const runner = await until(async () => {
+    const next = f.make();
+    try { await next.init(); return next; }
+    catch (e) { if (e.code === 'locked') return false; throw e; }
+  }, 'automatic kernel lock release');
+  const result = await settled(f, 'ocr-crash');
+  assert.equal((await settled(f, 'ocr-after-crash')).status, 'succeeded');
+  assert.equal(result.status, 'succeeded'); assert.equal(result.previousOutputUnknown, true);
+  const log = await fs.readFile(path.join(f.root, 'results/ocr-crash/review.log'), 'utf8');
+  assert.match(log, /previous output unknown/);
+  const events = await f.events();
+  assert.equal(events.filter(e => e.type === 'create').length, 2, 'one recovered job and one queued successor');
+  assert.equal(events.filter(e => e.type === 'start' && e.args.at(-1) === result.containerId).length, 1, 'recovered container is never restarted');
+  assert.ok(events.some(e => e.type === 'attach'));
+  assert.deepEqual(events.filter(e => e.type === 'running').map(e => e.running), [1, 1], 'recovered work consumes its scheduler slot');
+  await runner.close();
+});
+
+test('created container after uncertain start is ambiguous and is never rerun', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  await runner.enqueue(job('ocr-start-error', { env: [{ name: 'FAKE_START_FAIL', value: '1' }] }));
+  const result = await settled(f, 'ocr-start-error');
+  assert.equal(result.status, 'ambiguous'); assert.equal(result.reason, 'launch_uncertain');
+  assert.equal((await f.events()).filter(e => e.type === 'start').length, 1);
+  assert.equal((await f.events()).filter(e => e.type === 'rm').length, 1);
+  assert.equal((await runner.enqueue(job('ocr-another-name'))).created, false);
+});
+
+test('nonzero exit and timeout retain failure and clean only their owned containers', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const foreign = { Name: 'unrelated', Id: 'f'.repeat(64), State: { Running: true, Status: 'running', ExitCode: 0 }, Config: { Env: [], Labels: {} } };
+  await fs.writeFile(path.join(f.daemon, 'unrelated.container'), JSON.stringify(foreign));
+  const runner = f.make({ deadlineSeconds: 1 }); await runner.init();
+  await runner.enqueue(job('ocr-bad-exit', { env: [{ name: 'FAKE_EXIT', value: '7' }] }));
+  const failed = await settled(f, 'ocr-bad-exit');
+  assert.equal(failed.status, 'failed'); assert.equal(failed.exitCode, 7);
+  await runner.enqueue(job('ocr-timeout', { env: [{ name: 'FAKE_HOLD_MS', value: '60000' }, { name: 'FAKE_IGNORE_STOP', value: '1' }] }));
+  const timeout = await settled(f, 'ocr-timeout');
+  assert.equal(timeout.status, 'failed'); assert.equal(timeout.reason, 'timed_out');
+  const events = await f.events();
+  assert.ok(events.some(e => e.type === 'stop'));
+  assert.ok(events.some(e => e.type === 'kill'));
+  assert.ok(events.filter(e => ['stop', 'kill', 'rm'].includes(e.type)).every(e => e.args.at(-1) !== foreign.Id));
+  assert.equal(JSON.parse(await fs.readFile(path.join(f.daemon, 'unrelated.container'))).State.Running, true);
+});
+
+test('shutdown cancels the exact active container while preserving queued jobs for restart', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  await runner.enqueue(job('ocr-active', { env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  await runner.enqueue(job('ocr-queued', { pr: 8 }));
+  await runner.close();
+  assert.equal((await f.read('ocr-active')).reason, 'cancelled');
+  assert.equal((await f.read('ocr-queued')).status, 'queued');
+  const next = f.make(); await next.init();
+  assert.equal((await settled(f, 'ocr-queued')).status, 'succeeded');
+});
+
+async function seed(f, name, { running = false, exitCode = 0, missing = false, expired = false, foreign = false } = {}) {
+  const task = job(name);
+  const record = { version: 1, job: task, status: 'running', createdAt: new Date().toISOString(),
+    startedAt: new Date(Date.now() - (expired ? 10000 : 0)).toISOString(), runId: 'old-run',
+    containerName: 'ocrjob-' + name };
+  await fs.writeFile(path.join(f.root, 'state/jobs', name + '.json'), JSON.stringify(record));
+  if (!missing) {
+    const { createHash } = await import('node:crypto');
+    const labels = { 'ocr-bridge.root': createHash('sha256').update(f.root).digest('hex'),
+      'ocr-bridge.run': 'old-run', 'ocr-bridge.job': name };
+    if (foreign) labels['ocr-bridge.run'] = 'not-our-run';
+    const c = { Name: record.containerName, Id: 'b'.repeat(64),
+      State: { Running: running, Status: running ? 'running' : 'exited', ExitCode: exitCode },
+      Config: { Labels: labels, Env: Object.entries(credentials).map(([k,v]) => k + '=' + v) } };
+    await fs.writeFile(path.join(f.daemon, c.Name + '.container'), JSON.stringify(c));
+  }
+}
+
+for (const scenario of [
+  { label: 'running reattachment', running: true, expected: 'succeeded' },
+  { label: 'terminal exit', exitCode: 9, expected: 'failed' },
+  { label: 'lost container', missing: true, expected: 'ambiguous' },
+  { label: 'expired running container', running: true, expired: true, expected: 'failed' },
+]) test('restart recovery: ' + scenario.label, { timeout: 10000 }, async t => {
+  const f = await fixture(t); const original = f.make(); await original.init(); await original.close();
+  await seed(f, 'ocr-recover', scenario);
+  const runner = f.make({ deadlineSeconds: 2, resolveEnv: () => { assert.fail('recovery must not mint fresh credentials or recreate'); } });
+  await runner.init();
+  const result = await settled(f, 'ocr-recover');
+  assert.equal(result.status, scenario.expected);
+  if (scenario.expired) assert.equal(result.reason, 'timed_out');
+  assert.equal((await f.events()).filter(e => ['create', 'start'].includes(e.type)).length, 0);
+  if (!scenario.missing) {
+    const log = await fs.readFile(path.join(f.root, 'results/ocr-recover/review.log'), 'utf8');
+    for (const value of Object.values(credentials)) assert.ok(!log.includes(value));
+  }
+  if (scenario.missing) assert.equal(await runner.inFlight('owner/repo', 7, HEAD), true, 'ambiguous outcomes block automatic duplicate posting');
+});
+
+test('foreign container at the expected name is never stopped, removed or treated as success', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const original = f.make(); await original.init(); await original.close();
+  await seed(f, 'ocr-foreign', { running: true, foreign: true });
+  const runner = f.make(); await runner.init();
+  const result = await settled(f, 'ocr-foreign'); assert.equal(result.status, 'ambiguous');
+  assert.ok(!(await f.events()).some(e => ['stop', 'kill', 'rm'].includes(e.type)));
+});

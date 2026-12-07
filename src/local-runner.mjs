@@ -1,0 +1,544 @@
+// Durable, single-owner Docker scheduler. root must already exist on NFS.
+// The receiver owns job construction, credentials, posting policy and image.
+import fs from 'node:fs/promises';
+import { constants as fsFlags } from 'node:fs';
+import path from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import { execFile as nativeExecFile, spawn as nativeSpawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
+
+/** @typedef {{name:string, repo:string, pr:number, head:string, env:Array<{name:string,value:string}>}} Job */
+const ACTIVE = new Set(['queued', 'running', 'ambiguous']);
+const STATUSES = new Set([...ACTIVE, 'succeeded', 'failed']);
+const LOG_LIMIT = 8 * 1024 * 1024;
+const META_LIMIT = 128 * 1024;
+const SECRET = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIALS?|API_KEY|ACCESS_KEY)(?:$|_)/i;
+const FIXED = { HOME: '/tmp/ocr-home', OCR_HOME: '/tmp/ocr-home', OCR_TMPDIR: '/tmp',
+  TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1' };
+const plain = v => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
+const validRef = v => typeof v === 'string' && v.length > 0 && v.length <= 1024
+  && !/^[/-]|[/.]$|\.\.|@\{|\/\/|[\x00-\x20\x7f~^:?*\[\\]/.test(v)
+  && !v.split('/').some(p => p.startsWith('.') || p.endsWith('.lock')) && v !== '@';
+const fault = (code, message = code) => Object.assign(new Error(message), { code });
+
+function validateJob(input) {
+  if (!plain(input) || typeof input.name !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(input.name)
+    || typeof input.repo !== 'string' || input.repo.length > 200
+    || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(input.repo)
+    || !Number.isSafeInteger(input.pr) || input.pr < 1
+    || typeof input.head !== 'string' || !/^[a-fA-F0-9]{40}$/.test(input.head)
+    || !Array.isArray(input.env) || input.env.length > 128) throw fault('invalid_job', 'invalid job identity or env');
+  const seen = new Set();
+  const env = input.env.map(item => {
+    if (!plain(item) || typeof item.name !== 'string' || !/^[A-Z_][A-Z0-9_]{0,127}$/.test(item.name)
+      || typeof item.value !== 'string' || item.value.includes('\0') || item.value.length > 16384
+      || seen.has(item.name)) throw fault('invalid_env', 'invalid job environment');
+    if (SECRET.test(item.name)) throw fault('secret_metadata', 'secret environment must be resolved at launch');
+    if (Object.hasOwn(FIXED, item.name) || item.name === 'OCR_POSTER') throw fault('reserved_env', 'reserved runtime environment');
+    if (item.name === 'BASE_REF' && !validRef(item.value)) throw fault('invalid_ref', 'invalid base ref');
+    const identity = { REPO: input.repo, PR_NUMBER: String(input.pr), HEAD_SHA: input.head };
+    if (Object.hasOwn(identity, item.name) && item.value !== identity[item.name]) throw fault('invalid_identity', 'environment identity mismatch');
+    if (item.name.endsWith('_URL')) {
+      let url;
+      try { url = new URL(item.value); } catch { throw fault('invalid_url', 'invalid URL'); }
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password
+        || [...url.searchParams.keys()].some(k => SECRET.test(k))) throw fault('secret_url', 'invalid or secret URL');
+    }
+    seen.add(item.name);
+    return { name: item.name, value: item.value };
+  });
+  const job = { name: input.name, repo: input.repo, pr: input.pr, head: input.head.toLowerCase(), env };
+  if (Buffer.byteLength(JSON.stringify(job)) > 65536) throw fault('invalid_env', 'invalid environment size');
+  return job;
+}
+
+const sameHead = (a, b) => a.repo === b.repo && a.pr === b.pr && a.head.toLowerCase() === b.head.toLowerCase();
+
+export class LocalRunner {
+  /**
+   * resolveEnv is called once immediately before create. Its plain string map
+   * must contain GIT_TOKEN and OCR_LLM_TOKEN; extra launch-time values (e.g.
+   * checkpoints) are allowed. Its output is never persisted by this module.
+   * execFile/spawn follow node:child_process callback/process conventions.
+   * @param {{root:string, image:string, docker?:string, maxRunning?:number,
+   * maxQueued?:number, deadlineSeconds?:number, resolveEnv:(job:Job)=>Promise<Record<string,string>>,
+   * requireNfs?:boolean, uid?:number, gid?:number,
+   * execFile?:typeof nativeExecFile, spawn?:typeof nativeSpawn}} options
+   */
+  constructor({ root, image, docker = 'docker', maxRunning = 1, maxQueued = 20,
+    deadlineSeconds = 3600, resolveEnv, requireNfs = true, uid = 1000, gid = 1000,
+    execFile = nativeExecFile, spawn = nativeSpawn }) {
+    if (typeof root !== 'string' || !path.isAbsolute(root) || /[,\x00-\x1f]/.test(root)
+      || typeof image !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}$/.test(image)
+      || typeof docker !== 'string' || !docker || docker.includes('\0')
+      || !Number.isSafeInteger(maxRunning) || maxRunning < 1 || maxRunning > 32
+      || !Number.isSafeInteger(maxQueued) || maxQueued < 1 || maxQueued > 10000
+      || !Number.isFinite(deadlineSeconds) || deadlineSeconds <= 0 || deadlineSeconds > 604800
+      || ![uid, gid].every(v => Number.isSafeInteger(v) && v > 0)
+      || typeof resolveEnv !== 'function' || typeof requireNfs !== 'boolean'
+      || typeof execFile !== 'function' || typeof spawn !== 'function') throw fault('invalid_config', 'invalid runner configuration');
+    Object.assign(this, { root: path.resolve(root), image, docker, maxRunning, maxQueued,
+      deadlineSeconds, resolveEnv, requireNfs, uid, gid, execFile, spawn });
+    this.records = new Map(); this.workers = new Map(); this.serial = Promise.resolve();
+    this.closing = false; this.ready = false;
+  }
+
+  /** @returns {Promise<void>} */
+  async init() {
+    if (!this.initialization) this.initialization = this._init();
+    return this.initialization;
+  }
+
+  async _init() {
+    if (this.closing) throw fault('closed', 'runner closed');
+    this.realRoot = await fs.realpath(this.root);
+    if (/[,\x00-\x1f]/.test(this.realRoot)) throw fault('invalid_root');
+    await this._storage();
+    await this._directory('state');
+    this.lockPath = path.join(this.realRoot, 'state/runner.lock');
+    await this._acquireLock();
+    try {
+      for (const dir of ['state/jobs', 'workspaces', 'tmp', 'results']) await this._directory(dir);
+      const dir = await fs.opendir(path.join(this.realRoot, 'state/jobs'));
+      for await (const entry of dir) {
+        if (!entry.name.endsWith('.json')) continue; // interrupted atomic temp writes are never queue entries
+        const file = path.join(this.realRoot, 'state/jobs', entry.name);
+        const stat = await fs.lstat(file);
+        if (!stat.isFile() || stat.size > META_LIMIT) throw fault('invalid_state', 'invalid durable job file');
+        const record = JSON.parse(await fs.readFile(file, 'utf8'));
+        const job = validateJob(record.job);
+        if (entry.name !== job.name + '.json' || record.version !== 1 || !STATUSES.has(record.status)
+          || !Number.isFinite(Date.parse(record.createdAt))
+          || (record.status === 'running' && (!Number.isFinite(Date.parse(record.startedAt)) || typeof record.runId !== 'string'))
+          || (record.runId && record.containerName !== 'ocrjob-' + job.name)) throw fault('invalid_state', 'invalid durable job record');
+        this.records.set(job.name, { ...record, job });
+      }
+      if ([...this.records.values()].filter(r => r.status === 'running').length > this.maxRunning)
+        throw fault('recovery_limit', 'recovered running jobs exceed maxRunning; reconcile before startup');
+      this.rootLabel = createHash('sha256').update(this.realRoot).digest('hex');
+      this.ready = true;
+      this._schedule();
+    } catch (e) {
+      this.fatal = e;
+      await this._releaseLock();
+      throw e;
+    }
+  }
+
+  async _acquireLock() {
+    // Fixed shell literal, no interpolation. Kernel ownership outlives a PID
+    // record but ends on pipe EOF after receiver death. The persistent file is
+    // harmless and is NEVER unlinked (that would create a second lock inode).
+    const child = this.spawn('flock', ['-n', this.lockPath, 'sh', '-c', 'printf acquired; cat >/dev/null'],
+      { stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: true });
+    this.lockChild = child;
+    let acquired = false;
+    this.lockExit = new Promise(resolve => {
+      child.once('error', () => resolve());
+      child.once('close', () => {
+        this.lockHeld = false;
+        if (acquired && !this.releasingLock) {
+          this.fatal = fault('owner_lock_lost');
+          for (const worker of this.workers.values()) worker.controller.abort();
+        }
+        resolve();
+      });
+    });
+    child.stdin.on('error', () => {});
+    child.stderr.resume();
+    await new Promise((resolve, reject) => {
+      let marker = '';
+      const timer = setTimeout(() => {
+        child.stdin.end(); reject(fault('lock_timeout', 'owner lock acquisition timed out'));
+      }, 5000);
+      this.lockExit.then(() => {
+        clearTimeout(timer);
+        if (!acquired) reject(fault('locked', 'runner owner lock unavailable or held by another controller'));
+      });
+      child.stdout.on('data', buf => {
+        marker += buf.toString();
+        if (marker === 'acquired') {
+          acquired = true; this.lockHeld = true; clearTimeout(timer); resolve();
+        } else if (marker.length > 8) {
+          clearTimeout(timer); child.stdin.end(); reject(fault('invalid_lock_marker'));
+        }
+      });
+    });
+  }
+
+  async _releaseLock() {
+    if (!this.lockChild) return;
+    this.releasingLock = true;
+    this.lockChild.stdin.end();
+    await this.lockExit;
+    this.lockChild = null;
+  }
+
+  _exclusive(fn) {
+    const result = this.serial.then(fn);
+    this.serial = result.catch(() => {});
+    return result;
+  }
+
+  /** @param {Job} input @returns {Promise<{created:boolean,name:string}>} */
+  async enqueue(input) {
+    const job = validateJob(input);
+    return this._exclusive(async () => {
+      this._available(); await this._storage();
+      const existing = this.records.get(job.name);
+      if (existing) {
+        if (!sameHead(existing.job, job)) throw fault('name_collision', 'job name collision');
+        return { created: false, name: existing.job.name };
+      }
+      const inflight = [...this.records.values()].find(r => ACTIVE.has(r.status) && sameHead(r.job, job));
+      if (inflight) return { created: false, name: inflight.job.name };
+      if ([...this.records.values()].filter(r => r.status === 'queued').length >= this.maxQueued)
+        throw fault('queue_full', 'job queue is full');
+      const record = { version: 1, job, status: 'queued', createdAt: new Date().toISOString() };
+      await this._save(record);
+      this.records.set(job.name, record);
+      this._schedule();
+      return { created: true, name: job.name };
+    });
+  }
+
+  /** @param {string} repo @param {number} pr @param {string} head @returns {Promise<boolean>} */
+  async inFlight(repo, pr, head) {
+    return this._exclusive(async () => {
+      this._available(); await this._storage();
+      const identity = validateJob({ name: 'query', repo, pr, head, env: [] });
+      return [...this.records.values()].some(r => ACTIVE.has(r.status) && sameHead(r.job, identity));
+    });
+  }
+
+  _available() {
+    if (!this.ready || this.closing || this.fatal) throw fault('unavailable', 'runner is not accepting work');
+  }
+
+  _schedule() {
+    if (!this.ready || this.closing || this.fatal) return;
+    const records = [...this.records.values()].sort((a, b) =>
+      Number(b.status === 'running' || b.cleanupPending) - Number(a.status === 'running' || a.cleanupPending)
+      || a.createdAt.localeCompare(b.createdAt));
+    for (const record of records) {
+      if (this.workers.size >= this.maxRunning) break;
+      if (this.workers.has(record.job.name) || (!['queued', 'running'].includes(record.status) && !record.cleanupPending)) continue;
+      const controller = new AbortController();
+      const worker = { controller };
+      this.workers.set(record.job.name, worker);
+      worker.done = this._execute(record, controller.signal).catch(e => { this.fatal = e; }).finally(() => {
+        this.workers.delete(record.job.name); this._schedule();
+      });
+    }
+  }
+
+  async _storage(targets = []) {
+    if (await fs.realpath(this.root) !== this.realRoot) throw fault('storage_changed', 'NFS root changed');
+    for (const target of [this.realRoot, ...targets]) {
+      if (await fs.realpath(target) !== target) throw fault('storage_changed', 'managed storage must not be a symlink');
+      if (!this.requireNfs) continue;
+      const type = await new Promise((resolve, reject) => {
+        this.execFile('findmnt', ['--noheadings', '--output', 'FSTYPE,OPTIONS', '--target', target],
+          { encoding: 'utf8', timeout: 5000, maxBuffer: 4096 }, (err, out) => {
+            if (err) reject(fault('nfs_missing', 'NFS mount cannot be verified')); else resolve(out.trim());
+          });
+      });
+      const [filesystem, options = ''] = type.split(/\s+/, 2);
+      if (!['nfs', 'nfs4'].includes(filesystem) || !options
+        || options.split(',').some(v => ['nolock', 'local_lock=all', 'local_lock=flock'].includes(v)))
+        throw fault('nfs_missing', 'NFS with remote locking required; refusing local fallback');
+    }
+  }
+
+  async _directory(relative, worker = false) {
+    const target = path.join(this.realRoot, relative);
+    await this._storage();
+    // Verify the parent before creating below a possible nested mount.
+    await this._storage([path.dirname(target)]);
+    try { await fs.mkdir(target, { mode: 0o700 }); }
+    catch (e) { if (e.code !== 'EEXIST') throw e; }
+    await this._storage([target]);
+    // Operate on this exact directory inode, never follow a link or recurse
+    // through existing experiments, and never change the shared data root.
+    const handle = await fs.open(target, fsFlags.O_RDONLY | fsFlags.O_DIRECTORY | fsFlags.O_NOFOLLOW);
+    try {
+      let stat = await handle.stat();
+      if (!stat.isDirectory()) throw fault('invalid_directory');
+      if (worker) {
+        if (stat.uid !== this.uid || stat.gid !== this.gid) await handle.chown(this.uid, this.gid);
+        await handle.chmod(0o700);
+        stat = await handle.stat();
+        if (stat.uid !== this.uid || stat.gid !== this.gid || (stat.mode & 0o777) !== 0o700)
+          throw fault('worker_directory_unusable');
+      } else if (relative === 'workspaces' || relative === 'tmp') {
+        // Only these runner-owned parents need worker traversal. Listings,
+        // state, results and unrelated shared root permissions stay private.
+        if (stat.uid !== process.getuid()) throw fault('invalid_directory_owner');
+        await handle.chmod(0o711);
+      }
+    } finally { await handle.close(); }
+    await this._storage([target]);
+    return target;
+  }
+
+  async _atomic(file, value) {
+    const tmp = path.join(path.dirname(file), '.' + path.basename(file) + '.' + randomUUID() + '.tmp');
+    const handle = await fs.open(tmp, 'wx', 0o600);
+    try { await handle.writeFile(value); await handle.sync(); }
+    finally { await handle.close(); }
+    await fs.rename(tmp, file);
+    const dir = await fs.open(path.dirname(file), 'r');
+    try { await dir.sync(); } finally { await dir.close(); }
+  }
+
+  async _save(record) {
+    if (!this.lockHeld) throw fault('owner_lock_lost');
+    await this._storage([path.join(this.realRoot, 'state/jobs')]);
+    const text = JSON.stringify(record) + '\n';
+    if (Buffer.byteLength(text) > META_LIMIT) throw fault('invalid_state');
+    await this._atomic(path.join(this.realRoot, 'state/jobs', record.job.name + '.json'), text);
+  }
+
+  // No shell, secret argv, persistent env file or unsanitized subprocess error.
+  async _command(args, { input, timeoutMs = 15000, signal, output, maxBuffer = META_LIMIT } = {}) {
+    if (!this.lockHeld) throw fault('owner_lock_lost');
+    if (signal?.aborted) throw fault('cancelled');
+    let child;
+    try { child = this.spawn(this.docker, args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false }); }
+    catch { throw fault('docker_spawn'); }
+    let failure;
+    const stop = code => { failure ||= fault(code); child.kill('SIGKILL'); };
+    const abort = () => stop('cancelled');
+    signal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(() => stop('timed_out'), Math.max(1, timeoutMs));
+    const chunks = { stdout: [], stderr: [] };
+    let size = 0;
+    const consume = async (stream, source) => {
+      try {
+        for await (const buf of stream) {
+          if (output) await output(buf, source);
+          else {
+            size += buf.length;
+            if (size > maxBuffer) { stop('output_limit'); break; }
+            chunks[source].push(buf);
+          }
+        }
+      } catch { stop('output_io'); }
+    };
+    const reads = [consume(child.stdout, 'stdout'), consume(child.stderr, 'stderr')];
+    const completion = new Promise(resolve => {
+      child.once('error', () => { failure ||= fault('docker_spawn'); });
+      child.once('close', (code, sig) => resolve({ code, sig }));
+    });
+    child.stdin.on('error', () => {}); // EPIPE is qualified by child exit below.
+    child.stdin.end(input);
+    const exit = await completion;
+    clearTimeout(timer); signal?.removeEventListener('abort', abort);
+    await Promise.all(reads);
+    if (failure) throw failure;
+    const stdout = Buffer.concat(chunks.stdout).toString('utf8');
+    const stderr = Buffer.concat(chunks.stderr).toString('utf8');
+    if (exit.code !== 0) throw fault(/No such (?:object|container)/i.test(stderr) ? 'container_missing' : 'docker_exit');
+    return stdout;
+  }
+
+  async _inspect(record) {
+    let text;
+    try {
+      text = await this._command(['inspect', '--format', '{{json .State}}\n{{json .Config.Labels}}\n{{json .Id}}\n{{json .Config.Env}}', record.containerName]);
+    } catch (e) { if (e.code === 'container_missing') return null; throw e; }
+    let state, labels, id, env;
+    try { [state, labels, id, env] = text.trim().split('\n').map(JSON.parse); } catch { throw fault('invalid_inspect'); }
+    if (!plain(state) || typeof state.Running !== 'boolean' || !Number.isInteger(state.ExitCode)
+      || !Array.isArray(env) || !env.every(v => typeof v === 'string') || typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw fault('invalid_inspect');
+    if (labels?.['ocr-bridge.root'] !== this.rootLabel || labels?.['ocr-bridge.job'] !== record.job.name
+      || labels?.['ocr-bridge.run'] !== record.runId || (record.containerId && record.containerId !== id)) throw fault('container_ownership_mismatch');
+    return { state, id, env };
+  }
+
+  async _terminate(record) {
+    let container = await this._inspect(record);
+    if (!container) throw fault('container_missing');
+    if (container.state.Running) {
+      await this._command(['stop', '--time', '2', container.id], { timeoutMs: 5000 }).catch(() => {});
+      container = await this._inspect(record);
+      if (!container) throw fault('container_missing');
+      if (container.state.Running) {
+        await this._command(['kill', container.id], { timeoutMs: 5000 });
+        container = await this._inspect(record);
+      }
+    }
+    if (!container || container.state.Running) throw fault('termination_uncertain');
+    return container;
+  }
+
+  async _logger(record, secrets, recovered) {
+    const dir = await this._directory('results/' + record.job.name);
+    const file = path.join(dir, 'review.log');
+    const handle = await fs.open(file, fsFlags.O_WRONLY | fsFlags.O_APPEND | fsFlags.O_CREAT | fsFlags.O_NOFOLLOW, 0o600);
+    let bytes = (await handle.stat()).size;
+    const patterns = [...new Set(secrets.filter(Boolean).flatMap(s => [s, encodeURIComponent(s)]))].sort((a,b) => b.length - a.length);
+    const hold = Math.max(1, ...patterns.map(p => p.length));
+    const streams = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
+    let pending = '';
+    let writes = Promise.resolve();
+    const write = text => {
+      const result = writes.then(async () => {
+        const buf = Buffer.from(text);
+        const allowed = Math.max(0, LOG_LIMIT - bytes);
+        if (buf.length > allowed) record.logTruncated = true;
+        if (allowed) { const slice = buf.subarray(0, allowed); await handle.writeFile(slice); bytes += slice.length; }
+      });
+      writes = result.catch(() => {}); return result;
+    };
+    if (recovered) {
+      try { await write('[previous output unknown: Docker log driver is none]\n'); }
+      catch (e) { await handle.close(); throw e; }
+    }
+    const flush = async final => {
+      let text = pending;
+      for (const pattern of patterns) text = text.replaceAll(pattern, '[REDACTED]');
+      const cut = final ? text.length : Math.max(0, text.length - hold);
+      pending = text.slice(cut);
+      await write(text.slice(0, cut));
+    };
+    return {
+      output: async (buf, source) => { pending += streams[source].write(buf); await flush(false); },
+      close: async () => {
+        try {
+          for (const decoder of Object.values(streams)) pending += decoder.end();
+          await flush(true);
+          await handle.sync();
+        } finally { await handle.close(); }
+      },
+    };
+  }
+
+  async _finish(record, status, reason, container) {
+    Object.assign(record, { status, reason, finishedAt: new Date().toISOString(), cleanupPending: Boolean(container) });
+    if (container) record.exitCode = container.state.ExitCode;
+    // Persist terminal outcome before deleting Docker's last exit evidence.
+    await this._save(record);
+    if (container) {
+      const current = await this._inspect(record);
+      if (current?.state.Running) throw fault('termination_uncertain');
+      if (current) await this._command(['rm', current.id]);
+      record.cleanupPending = false;
+      await this._save(record);
+    }
+  }
+
+  async _execute(record, signal) {
+    let container;
+    let logger;
+    const recovering = record.status !== 'queued';
+    try {
+      await this._storage([path.join(this.realRoot, 'state/jobs')]);
+      if (recovering) {
+        container = await this._inspect(record);
+        if (!container) {
+          if (record.cleanupPending && record.status !== 'running') {
+            record.cleanupPending = false; await this._save(record); return;
+          }
+          await this._finish(record, 'ambiguous', 'container_missing'); return;
+        }
+        if (record.cleanupPending && record.status !== 'running') {
+          if (container.state.Running) throw fault('termination_uncertain');
+          await this._finish(record, record.status, record.reason, container); return;
+        }
+      } else {
+        await this._directory('workspaces/' + record.job.name, true);
+        await this._directory('tmp/' + record.job.name, true);
+        await this._directory('results/' + record.job.name);
+        let timer;
+        const dynamic = await Promise.race([Promise.resolve().then(() => this.resolveEnv(structuredClone(record.job))),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(fault('credentials_timeout')), 15000); })]).finally(() => clearTimeout(timer));
+        if (!plain(dynamic) || !dynamic.GIT_TOKEN || !dynamic.OCR_LLM_TOKEN || Object.keys(dynamic).length > 128
+          || Buffer.byteLength(JSON.stringify(dynamic)) > 65536
+          || Object.entries(dynamic).some(([k,v]) => !/^[A-Z_][A-Z0-9_]{0,127}$/.test(k)
+            || typeof v !== 'string' || v.length > 16384 || /[\r\n\0]/.test(v)
+            || Object.hasOwn(FIXED, k) || ['REPO', 'PR_NUMBER', 'HEAD_SHA', 'OCR_POSTER'].includes(k))) throw fault('invalid_credentials');
+        if (signal.aborted || this.closing) return; // still queued; no launch happened
+        await this._storage([path.join(this.realRoot, 'workspaces', record.job.name), path.join(this.realRoot, 'tmp', record.job.name)]);
+        Object.assign(record, { status: 'running', runId: randomUUID(), containerName: 'ocrjob-' + record.job.name, startedAt: new Date().toISOString() });
+        await this._save(record);
+        const publicEnv = Object.fromEntries(record.job.env.map(e => [e.name, e.value]));
+        for (const key of Object.keys(dynamic)) delete publicEnv[key];
+        Object.assign(publicEnv, FIXED, { REPO: record.job.repo, PR_NUMBER: String(record.job.pr), HEAD_SHA: record.job.head });
+        const args = ['create', '--name', record.containerName, '--log-driver=none', '--network=host', '--read-only',
+          '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=4g', '--cpus=2', `--user=${this.uid}:${this.gid}`,
+          '--label', 'ocr-bridge.root=' + this.rootLabel, '--label', 'ocr-bridge.job=' + record.job.name, '--label', 'ocr-bridge.run=' + record.runId,
+          '--mount', `type=bind,source=${path.join(this.realRoot, 'workspaces', record.job.name)},target=/workspace`,
+          '--mount', `type=bind,source=${path.join(this.realRoot, 'tmp', record.job.name)},target=/tmp`, '--env-file', '/dev/stdin'];
+        for (const [key, value] of Object.entries(publicEnv)) args.push('--env', key + '=' + value);
+        args.push(this.image);
+        await this._command(args, { input: Object.entries(dynamic).map(([k,v]) => k + '=' + v).join('\n') + '\n' });
+        container = await this._inspect(record);
+        if (!container) throw fault('container_missing');
+        record.containerId = container.id; await this._save(record);
+      }
+      // Recover original credentials from Docker's private Env, never by
+      // minting new tokens. This also redacts launch-time checkpoint extras.
+      const publicKeys = new Set([...record.job.env.map(e => e.name), ...Object.keys(FIXED), 'REPO', 'PR_NUMBER', 'HEAD_SHA']);
+      const secrets = container.env.filter(e => SECRET.test(e.slice(0, e.indexOf('='))) || !publicKeys.has(e.slice(0, e.indexOf('='))))
+        .map(e => e.slice(e.indexOf('=') + 1));
+      logger = await this._logger(record, secrets, recovering);
+      if (recovering) record.previousOutputUnknown = true;
+      let reason;
+      if (!recovering || container.state.Running) {
+        const remaining = Date.parse(record.startedAt) + this.deadlineSeconds * 1000 - Date.now();
+        try {
+          if (remaining <= 0) throw fault('timed_out');
+          const args = recovering ? ['attach', '--no-stdin', '--sig-proxy=false', container.id] : ['start', '--attach', container.id];
+          await this._command(args, { timeoutMs: remaining, signal, output: logger.output });
+        } catch (e) {
+          if (['cancelled', 'timed_out'].includes(e.code)) reason = e.code;
+          else record.outputUnknown = true;
+        }
+        container = await this._inspect(record);
+        if (!container) throw fault('container_missing');
+        if (container.state.Running || reason) {
+          container = await this._terminate(record);
+          reason ||= 'attachment_lost';
+        }
+      }
+      await logger.close(); logger = null;
+      if (container.state.Status !== 'exited') {
+        await this._finish(record, 'ambiguous', 'launch_uncertain', container);
+      } else {
+        await this._finish(record, reason === 'attachment_lost' ? 'ambiguous' : !reason && container.state.ExitCode === 0 ? 'succeeded' : 'failed',
+          reason || (container.state.ExitCode === 0 ? 'exit_zero' : 'nonzero_exit'), container);
+      }
+    } catch (e) {
+      if (logger) await logger.close().catch(() => {});
+      // Unknown exceptions may contain provider secrets. Persist finite codes
+      // only. Failure to inspect/stop/save halts scheduling until recovery.
+      if (record.status === 'queued') {
+        await this._finish(record, 'failed', 'launch_preflight_failed');
+      } else if (e.code === 'container_ownership_mismatch') {
+        await this._finish(record, 'ambiguous', 'container_ownership_mismatch');
+      } else {
+        const current = await this._inspect(record);
+        const stopped = current?.state.Running ? await this._terminate(record) : current;
+        await this._finish(record, 'ambiguous', e.code === 'container_missing' ? 'container_missing' : 'runner_error', stopped);
+      }
+    }
+  }
+
+  /** Cancel active attachments, settle exact owned workers, then release flock. @returns {Promise<void>} */
+  async close() {
+    if (!this.shutdown) this.shutdown = this._close();
+    return this.shutdown;
+  }
+
+  async _close() {
+    this.closing = true;
+    await this.serial;
+    if (this.initialization) await this.initialization.catch(() => {});
+    for (const worker of this.workers.values()) worker.controller.abort();
+    await Promise.all([...this.workers.values()].map(w => w.done));
+    await this._releaseLock();
+    this.ready = false;
+    if (this.fatal) throw fault('runner_halted', 'runner halted; durable state requires recovery');
+  }
+}

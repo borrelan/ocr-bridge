@@ -1,13 +1,14 @@
 // Post an OpenCodeReview JSON result back to a GitHub or Gitea pull request.
 //
+// Reports retain OCR's severity, coverage and finding evidence. GitHub updates
+// only this App's summary and deduplicates by finding identity plus anchor.
 // Policy parity with PR-Agent:
-//  - severity prefixes (Important / Nit), Important first, max N nits inline
-//    on the first review and none on later ones (OCR_NITS_FIRST_ROUND_ONLY);
-//  - optionally, an Important finding that quotes no code is demoted to a nit
+//  - severity ordering, capped low-severity inline findings on the first review;
+//  - optionally, a high/critical finding without quoted code becomes medium
 //    (OCR_DEMOTE_UNQUOTED_IMPORTANT, off by default);
 //  - `--carry-forward` moves the checkpoint to a rebased, patch-identical head
 //    without a review (run-review.sh decides; OCR_SKIP_UNCHANGED_REBASE);
-//  - one finding per root cause (path + category + snippet);
+//  - one finding per exact cause description (path + category + code + content);
 //  - generated/lockfile/vendor paths dropped;
 //  - incremental inline dedupe against existing bot review comments;
 //  - sticky summary comment (updated in place) + failed/deferred findings.
@@ -16,7 +17,9 @@
 // comment shape differs (`line`/`side` vs `new_position`).
 
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { appId, ownedGithubComment } from './comment-identity.mjs';
 
 const DEFAULT_API = 'https://api.github.com';
 export const MARKER = '<!-- ocr-summary -->';
@@ -32,9 +35,9 @@ const CARRIED_MARKER = '<!-- ocr-carried -->';
 const CARRIED_LINE_RE = /^<!-- ocr-carried -->.*$\n?/gm;
 const SKIP_TEXT = 'No reviewable code changes';
 
-// Cap every "details" list in the sticky summary so one pathological run cannot
-// turn the comment into hundreds of lines.
+// Bound diagnostic lists. Finding fallback evidence is never truncated.
 const MAX_DETAILS = 10;
+const MAX_ANALYSIS = 20_000;
 
 const SEVERITY_RANK = { critical: 4, high: 3, medium: 2, low: 1 };
 const DEFAULT_SKIP = [
@@ -47,20 +50,38 @@ const DEFAULT_SKIP = [
 export const severityRank = (severity) =>
   SEVERITY_RANK[String(severity || '').toLowerCase()] ?? 0;
 
-export const severityPrefix = (severity) => {
-  const rank = severityRank(severity);
-  if (rank >= 3) return 'Important — ';
-  if (rank >= 1) return 'Nit — ';
-  return '';
+export const severityPrefix = (severity, style = 'native') => {
+  if (style === 'native') {
+    const rank = severityRank(severity);
+    return rank >= 3 ? 'Important — ' : rank >= 1 ? 'Nit — ' : '';
+  }
+  const value = String(severity || '').toLowerCase();
+  return severityRank(value) ? `${value[0].toUpperCase()}${value.slice(1)} — ` : '';
 };
+
+// Only the publisher may emit HTML/control comments. Model prose remains Markdown.
+const safeMarkdown = (value) => String(value ?? '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const safeInline = (value) => safeMarkdown(value).replace(/[\r\n]/g, ' ')
+  .replace(/`/g, '&#96;').replace(/\|/g, '&#124;');
+const codeBlock = (value, language = '') => {
+  const text = String(value);
+  const fence = '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((match) => match[0].length + 1)));
+  return `${fence}${language}\n${text}\n${fence}`;
+};
+const validSha = (value) => /^[0-9a-f]{7,40}$/i.test(String(value || ''));
+const FINGERPRINT_RE = /^<!-- ocr-finding: ([0-9a-f]{64}) -->$/m;
 
 export const shouldSkipPath = (path, patterns = DEFAULT_SKIP) =>
   patterns.some((pattern) => new RegExp(pattern).test(String(path)));
 
-const findingKey = (finding) =>
-  `${finding.path}|${finding.category || ''}|${String(
-    finding.existing_code || finding.content || '',
-  ).trim().slice(0, 120)}`;
+const findingKey = (finding) => JSON.stringify([
+  finding.path, String(finding.category || '').trim().toLowerCase(),
+  String(finding.existing_code || '').trim(),
+  String(finding.content || finding.message || '').trim(),
+]);
+const fingerprint = (finding) => createHash('sha256')
+  .update(JSON.stringify([findingKey(finding), String(finding.severity || '').toLowerCase()])).digest('hex');
 
 export const dedupeFindings = (findings) => {
   const seen = new Map();
@@ -74,10 +95,10 @@ export const dedupeFindings = (findings) => {
   return [...seen.values()];
 };
 
-// An Important finding must quote the code path it is about (the severity
+// A high/critical finding must quote the code path it is about (the severity
 // rubric in run-review.sh asks for that). One whose text carries no inline code
-// span is demoted to a nit (`medium`), so speculative "could be" findings stop
-// opening must-answer threads. Opt-in (OCR_DEMOTE_UNQUOTED_IMPORTANT).
+// span can be demoted to medium by the existing opt-in policy. Medium remains
+// a real severity and is eligible for inline GitHub feedback.
 export const quotesCode = (finding) =>
   /`[^`\n]+`/.test(String(finding?.content || finding?.message || ''));
 
@@ -95,6 +116,7 @@ export const normalizeFindings = (
     routeSeverityBelow = '',
     routeCategories = [],
     demote = false,
+    provider = 'github',
   } = {},
 ) => {
   const relevant = (demote ? demoteUnquoted(findings) : findings).filter(
@@ -116,32 +138,63 @@ export const normalizeFindings = (
     return categories.has(String(finding.category || '').trim().toLowerCase());
   };
   const keepInline = unique.filter((finding) => !routed(finding));
-  const important = keepInline.filter((finding) => severityRank(finding.severity) >= 3);
-  const nits = keepInline.filter((finding) => severityRank(finding.severity) < 3);
+  // Medium and unknown severities are never silently treated as cosmetic nits.
+  // Preserve Gitea's existing routing policy.
+  const nit = (finding) => provider === 'gitea'
+    ? severityRank(finding.severity) < 3 : severityRank(finding.severity) === 1;
+  const important = keepInline.filter((finding) => !nit(finding));
+  const nits = keepInline.filter(nit);
+  const limit = Number.isFinite(maxNits) ? Math.max(0, Math.floor(maxNits)) : 3;
   return {
-    inline: [...important, ...nits.slice(0, maxNits)],
-    deferred: [...nits.slice(maxNits), ...unique.filter(routed)],
+    inline: [...important, ...nits.slice(0, limit)],
+    deferred: [...nits.slice(limit), ...unique.filter(routed)],
+    admitted: unique,
+    excluded: findings.length - relevant.length,
+    duplicates: relevant.length - unique.length,
   };
 };
 
-export const commentBody = (finding) => {
-  const text = `${severityPrefix(finding.severity)}${String(
-    finding.content || finding.message || '',
-  ).trim()}`;
-  const suggestion = finding.suggestion_code
-    ? `\n\n\`\`\`suggestion\n${finding.suggestion_code}\n\`\`\``
-    : '';
-  return text + suggestion;
+const suggestionBlock = (finding) => {
+  const controls = /<!--\s*ocr-/i.test(String(finding.suggestion_code));
+  return codeBlock(controls ? safeMarkdown(finding.suggestion_code) : finding.suggestion_code,
+    controls ? '' : 'suggestion');
+};
+// Exact legacy content is admitted only alongside ownership and an overlapping
+// anchor. Never recover the old location-only suppression policy.
+const nativeFindingBody = (finding) => `${severityPrefix(finding.severity)}${safeMarkdown(
+  String(finding.content || finding.message || '').trim())}`
+  + (finding.suggestion_code ? `\n\n${suggestionBlock(finding)}` : '');
+
+export const commentBody = (finding, { provider = 'github', style = 'native' } = {}) => {
+  const content = String(finding.content || finding.message || '').trim();
+  if (provider === 'gitea') return nativeFindingBody(finding);
+  const label = severityPrefix(finding.severity, 'extended').replace(/ — $/, '') || 'Unknown severity';
+  const category = finding.category ? ` · ${safeInline(finding.category)}` : '';
+  const lines = [style === 'native' ? nativeFindingBody(finding)
+    : `${label}${category} — ${safeMarkdown(content || 'No explanation provided.')}`];
+  if (style === 'extended') {
+    if (finding.existing_code) lines.push('', '**Code evidence**', '',
+      codeBlock(safeMarkdown(finding.existing_code)));
+    if (finding.suggestion_code) {
+      // A suggestion containing publisher control comments cannot be offered as a
+      // commit-ready edit. Keep its complete text visible as escaped evidence.
+      lines.push('', suggestionBlock(finding));
+    }
+    if (finding.demoted_from) lines.push('', `Original severity: ${safeInline(finding.demoted_from)} (configured rubric).`);
+    lines.push('', '_Evidence: model analysis; execution not demonstrated._');
+  }
+  lines.push('', `<!-- ocr-finding: ${fingerprint(finding)} -->`);
+  return lines.join('\n');
 };
 
-export const toInlineComments = (findings, { provider = 'github' } = {}) => {
+export const toInlineComments = (findings, { provider = 'github', style = 'native' } = {}) => {
   const comments = [];
   for (const finding of findings) {
     if (!finding.path) continue;
     const end = Number(finding.end_line ?? finding.start_line);
     const start = Number(finding.start_line ?? finding.end_line);
-    if (!Number.isFinite(end) || end <= 0) continue;
-    const body = commentBody(finding);
+    if (!Number.isInteger(end) || end <= 0 || !Number.isInteger(start) || start <= 0 || start > end) continue;
+    const body = commentBody(finding, { provider, style });
     if (!body) continue;
     // GitHub anchors on the new-file line with a side; Gitea takes a single
     // new-file position (no multi-line ranges).
@@ -177,8 +230,17 @@ export const overlaps = (a, b) => {
   return as <= be && bs <= ae;
 };
 
-export const filterIncremental = (comments, existing) =>
-  comments.filter((comment) => !existing.some((previous) => overlaps(comment, previous)));
+export const filterIncremental = (comments, existing, findings = []) =>
+  comments.filter((comment) => !existing.some((previous) => {
+    if (!overlaps(comment, previous)) return false;
+    const current = FINGERPRINT_RE.exec(String(comment.body || ''))?.[1];
+    const prior = FINGERPRINT_RE.exec(String(previous.body || ''))?.[1];
+    if (current && prior) return current === prior;
+    if (!prior && current && findings.some((finding) => fingerprint(finding) === current
+        && nativeFindingBody(finding) === String(previous.body || '').trim())) return true;
+    return Boolean(comment.body && previous.body)
+      && String(comment.body).trim() === String(previous.body).trim();
+  }));
 
 // Reviews of this PR that ran before, read from the sticky summary. A sticky
 // written before the round marker existed counts as one review unless it was
@@ -191,92 +253,147 @@ export const previousRound = (body) => {
   return text.includes(SKIP_TEXT) ? 0 : 1;
 };
 
+const reportStatus = (data) => {
+  const status = String(data.status || '').toLowerCase();
+  if (status === 'failed') return 'Failed';
+  if (status === 'partial' || data.manifest?.coverage?.failed?.length > 0) return 'Partial';
+  if (status === 'skipped' || /no items were selected/i.test(String(data.message || ''))) return 'Skipped';
+  return ['complete', 'success'].includes(status) && Array.isArray(data.manifest?.coverage?.failed)
+    ? 'Complete' : 'Unknown';
+};
+
+// Only the qualified public Markdown field may cross this boundary. Metadata
+// proves schema/status/range; its private diagnostics are never report content.
+const behaviorLines = (data, context) => {
+  const unavailable = (reason) => [`Behavior walkthrough: not provided. Unavailable: ${reason}.`];
+  const meta = data.analysis_meta;
+  if (typeof data.analysis !== 'string' || !data.analysis.trim() || !meta) {
+    return unavailable('no qualified analysis was supplied');
+  }
+  if (meta.schema_version !== 'ocr.review-analysis/v2'
+      || !['complete', 'partial', 'failed'].includes(meta.execution_status)) {
+    return unavailable('unsupported analysis contract');
+  }
+  if (meta.execution_status === 'failed') return unavailable('analysis execution failed');
+  const heads = [context.OCR_REVIEWED_HEAD, context.head, data.head_sha, data.context?.head]
+    .filter((head) => head != null && head !== '');
+  const fullSha = (value) => typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value);
+  const sameSha = (a, b) => fullSha(a) && fullSha(b) && a.toLowerCase() === b.toLowerCase();
+  if (!heads.length || !heads.every((head) => sameSha(head, meta.comparison?.head))
+      || !sameSha(context.OCR_FROM_SHA, meta.comparison?.old)) {
+    return unavailable('analysis could not be bound to the reviewed commit range');
+  }
+  const status = meta.execution_status === 'complete' ? 'Complete' : 'Partial';
+  return [`Behavior walkthrough: **${status}**${status === 'Partial' && meta.stop_reason === 'token_budget'
+    ? ' — token budget reached' : ''}.`, '', safeMarkdown(data.analysis.slice(0, MAX_ANALYSIS)),
+  ...(data.analysis.length > MAX_ANALYSIS ? ['', '_Analysis truncated at 20,000 characters._'] : [])];
+};
+
+const identityLines = (context) => {
+  const head = context.OCR_REVIEWED_HEAD || 'unknown';
+  const base = context.OCR_BASE_SHA || 'unknown';
+  const from = context.OCR_FROM_REF || 'unknown';
+  const mode = ['full', 'incremental', 'carried'].includes(context.OCR_REVIEW_MODE)
+    ? context.OCR_REVIEW_MODE : 'unknown';
+  return [
+    `Reviewed head: \`${safeInline(head)}\` · Base: \`${safeInline(base)}\``,
+    `Requested head: \`${safeInline(context.HEAD_SHA || 'unknown')}\``,
+    `Range: \`${safeInline(from)}...${safeInline(head)}\` · Mode: ${mode}`,
+  ];
+};
+
 export const buildSummary = ({
-  data, posted, total, failed, deferred, checkpoint, round = 0, nitsSummaryOnly = false,
+  data, posted = 0, total, admitted, suppressed = 0, excluded = 0, duplicates = 0,
+  failed = [], deferred = [], checkpoint, round = 0, nitsSummaryOnly = false,
+  context = {}, publicationWarnings = [],
+  style = 'native',
 }) => {
   const summary = data.summary || {};
-  const model = data.llm?.model || '';
-  const skipped = /no items were selected/i.test(String(data.message || ''));
-  const lines = [
-    MARKER,
-    '### 🤖 OpenCodeReview',
-    '',
-  ];
-  if (skipped) {
-    lines.push(
-      `${SKIP_TEXT} — this PR only touches docs, generated files, `
-      + 'or file types OCR does not review.',
-    );
-  } else if (data.message) {
-    lines.push(String(data.message));
+  const status = reportStatus(data);
+  const count = admitted?.length ?? total ?? 0;
+  const incomplete = Array.isArray(data.manifest?.coverage?.failed) ? data.manifest.coverage.failed : [];
+  const coverage = status === 'Complete' ? 'Complete for selected items'
+    : status === 'Skipped' ? 'No review performed'
+      : ['Partial', 'Failed'].includes(status) ? 'Incomplete' : 'Unknown';
+  const statusLine = `Status: **${status}**${failed.length || publicationWarnings.length ? ' · Inline publication incomplete' : ''}`;
+  const coverageLine = `Coverage: ${coverage}. Excluded files are not evidence of review.`;
+  const lines = [MARKER, '### 🤖 OpenCodeReview', ''];
+  if (style === 'extended') {
+    lines.push(...identityLines(context), '', statusLine, coverageLine, '',
+      `Reviewed ${safeInline(summary.files_reviewed ?? '?')} file(s): **${count}** finding(s).`,
+      `${posted} inline + ${suppressed} already reported + ${deferred.length} summary-only + ${failed.length} unplaced = ${count} admitted.`,
+      `Excluded: ${excluded} input finding(s). Duplicate input findings: ${duplicates}.`, '',
+      ...behaviorLines(data, context),
+      'Evidence: model analysis; execution not demonstrated. Tests/builds: no execution evidence provided.', '',
+      '| Severity | Findings |', '| --- | ---: |');
   } else {
-    lines.push(
-      `Reviewed ${summary.files_reviewed ?? '?'} file(s): **${total}** finding(s)` +
-      ` (${posted} inline${failed.length ? `, ${failed.length} in this summary` : ''}` +
-      `${deferred.length ? `, ${deferred.length} additional in this summary` : ''}).`,
-    );
+    if (status === 'Failed') lines.push('Review could not complete.');
+    else if (status === 'Skipped') lines.push(`${SKIP_TEXT} — OCR selected no items.`);
+    else if (data.message) lines.push(safeMarkdown(data.message));
+    else lines.push(`Reviewed ${safeInline(summary.files_reviewed ?? '?')} file(s): **${count}** finding(s)`
+      + ` (${posted} inline${failed.length ? `, ${failed.length} in this summary` : ''}`
+      + `${deferred.length ? `, ${deferred.length} additional in this summary` : ''}).`);
+    lines.push('', statusLine, coverageLine);
   }
-  if (model && !skipped) {
+  for (const severity of style === 'extended' ? ['critical', 'high', 'medium', 'low', 'unknown'] : []) {
+    const n = (admitted || []).filter((finding) => severity === 'unknown'
+      ? !severityRank(finding.severity) : String(finding.severity).toLowerCase() === severity).length;
+    lines.push(`| ${severity[0].toUpperCase()}${severity.slice(1)} | ${admitted ? n : '?'} |`);
+  }
+  if (style === 'extended') {
+    if (status === 'Skipped') lines.push('', `${SKIP_TEXT} — OCR selected no items; exclusion details may be unavailable.`);
+    else if (status === 'Failed') lines.push('', 'Review could not complete.');
+    else if (data.message) lines.push('', safeMarkdown(data.message));
+  }
+  if (data.llm?.model && status !== 'Skipped') {
     const cached = Number(summary.cache_read_tokens || 0);
-    lines.push(
-      '',
-      `<sub>model \`${model}\` · ${summary.total_tokens ?? '?'} tokens`
-      + `${cached ? ` (${cached} cached)` : ''} · ${summary.elapsed ?? '?'}</sub>`,
-    );
+    lines.push('', `<sub>model \`${safeInline(data.llm.model)}\` · ${safeInline(summary.total_tokens ?? '?')} tokens`
+      + `${cached ? ` (${safeInline(cached)} cached)` : ''} · ${safeInline(summary.elapsed ?? '?')}</sub>`);
   }
-  // OCR only exits non-zero for operational failures; a partial run still
-  // exits 0 and reports the affected files under manifest.coverage.failed.
-  // Surface them so "partially complete" is actionable instead of a mystery.
-  const incomplete = Array.isArray(data.manifest?.coverage?.failed)
-    ? data.manifest.coverage.failed
-    : [];
   if (incomplete.length > 0) {
     lines.push('', '<details><summary>Not reviewed</summary>', '');
     for (const item of incomplete.slice(0, MAX_DETAILS)) {
       const why = [item.classification, item.reason].filter(Boolean).join(': ');
-      lines.push(`- \`${item.path}\`${why ? ` — ${why}` : ''}`);
+      lines.push(`- \`${safeInline(item.path)}\`${why ? ` — ${safeMarkdown(why)}` : ''}`);
     }
-    if (incomplete.length > MAX_DETAILS) {
-      lines.push(`- …and ${incomplete.length - MAX_DETAILS} more`);
-    }
+    if (incomplete.length > MAX_DETAILS) lines.push(`- …and ${incomplete.length - MAX_DETAILS} more`);
     lines.push('', '</details>');
   }
-  const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+  const warnings = [...(Array.isArray(data.warnings) ? data.warnings : []), ...publicationWarnings];
   if (warnings.length > 0) {
     lines.push('', '<details><summary>Reviewer warnings</summary>', '');
     for (const warning of warnings.slice(0, MAX_DETAILS)) {
-      const where = warning.file ? `\`${warning.file}\` — ` : '';
-      lines.push(`- ${where}${warning.message || 'unknown warning'}`);
+      const where = warning.file ? `\`${safeInline(warning.file)}\` — ` : '';
+      const message = warning.code === 'review_execution_failed'
+        ? 'Review execution failed; retained logs are available to the operator.'
+        : warning.message || 'unknown warning';
+      lines.push(`- ${where}${safeMarkdown(message)}`);
     }
-    if (warnings.length > MAX_DETAILS) {
-      lines.push(`- …and ${warnings.length - MAX_DETAILS} more`);
-    }
+    if (warnings.length > MAX_DETAILS) lines.push(`- …and ${warnings.length - MAX_DETAILS} more`);
     lines.push('', '</details>');
   }
   if (failed.length > 0) {
     lines.push('', '<details><summary>Findings the reviewer could not place inline</summary>', '');
     for (const item of failed) {
-      lines.push(`- \`${item.path}:${item.line}\` — ${item.body.split('\n')[0]}`);
+      lines.push(`#### \`${safeInline(item.path)}:${safeInline(item.line ?? 'unknown')}\``, '',
+        safeMarkdown(String(item.body).replace(FINGERPRINT_RE, '').trimEnd())
+          .replace(/&amp;(lt|gt|amp);/g, '&$1;'), '');
     }
-    lines.push('', '</details>');
+    lines.push('</details>');
   }
   if (deferred.length > 0) {
-    const title = nitsSummaryOnly
+    const title = nitsSummaryOnly ? style === 'native'
       ? 'Nits (listed here only: inline threads are opened for nits on the first review)'
-      : 'Additional findings';
+      : 'Additional findings (low-severity inline limit and configured routes)' : 'Additional findings';
     lines.push('', `<details><summary>${title}</summary>`, '');
     for (const finding of deferred) {
-      lines.push(
-        `- \`${finding.path}\` — ${String(finding.content || finding.message || '').trim()}`,
-      );
+      lines.push(`#### \`${safeInline(finding.path)}:${safeInline(finding.start_line ?? finding.end_line ?? 'unknown')}\``, '',
+        commentBody(finding, { style }), '');
     }
-    lines.push('', '</details>');
+    lines.push('</details>');
   }
-  // Cross-push checkpoint. Written only when the run reviewed everything it
-  // selected, so the next push can review <checkpoint>..<head> instead of the
-  // whole merge-base range. Absent => next run falls back to the full range.
-  if (round > 0) lines.push('', `<!-- ocr-round: ${round} -->`);
-  if (checkpoint?.head && checkpoint?.base) {
+  if (Number.isSafeInteger(round) && round > 0) lines.push('', `<!-- ocr-round: ${round} -->`);
+  if (validSha(checkpoint?.head) && validSha(checkpoint?.base)) {
     lines.push('', `${CHECKPOINT_PREFIX} ${checkpoint.head} base=${checkpoint.base} -->`);
   }
   return lines.join('\n');
@@ -286,18 +403,23 @@ export const buildSummary = ({
 // (run-review.sh compared `git patch-id --stable` of base...head): move the
 // checkpoint to the new head/base and say why no review ran. Everything else in
 // the summary, including the round marker, is kept.
-export const carryForwardSummary = (body, { head, base, previousHead }) => {
-  const short = (sha) => String(sha || '').slice(0, 7);
+export const carryForwardSummary = (body, { head, base, previousHead, fromRef, style = 'native' }) => {
+  if (!validSha(head) || !validSha(base)) throw new Error('carry-forward: invalid commit identity');
+  const short = (sha) => safeInline(String(sha || '').slice(0, 7));
   const note = `${CARRIED_MARKER} _Rebased, patch unchanged; previous review carried forward_`
     + ` (\`${short(previousHead)}\` → \`${short(head)}\`, base \`${short(base)}\`).`;
   const lines = String(body || '')
     .replace(CHECKPOINT_LINE_RE, '')
     .replace(CARRIED_LINE_RE, '')
+    .replace(/^(?:Reviewed head:|Requested head:|Range:|Status:).*\n?/gm, '')
     .replace(/\n{3,}/g, '\n\n')
     .trimEnd()
     .split('\n');
   const header = lines.findIndex((line) => line.startsWith('### '));
-  lines.splice(header >= 0 ? header + 1 : lines.length, 0, '', note);
+  lines.splice(header >= 0 ? header + 1 : lines.length, 0, '', note,
+    ...(style === 'extended' ? ['', ...identityLines({ OCR_REVIEWED_HEAD: head,
+      OCR_BASE_SHA: base, HEAD_SHA: head, OCR_FROM_REF: fromRef, OCR_REVIEW_MODE: 'carried' }),
+    '', 'Status: **Carried**'] : []));
   return `${lines.join('\n').replace(/\n{3,}/g, '\n\n')}\n\n${CHECKPOINT_PREFIX} ${head} base=${base} -->`;
 };
 
@@ -309,14 +431,37 @@ const apiRequest = async (api, provider, token, path, opts = {}) => {
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
     };
-  const res = await fetch(`${api}${path}`, {
-    ...opts,
-    headers: { ...auth, ...(opts.headers || {}) },
-  });
-  if (!res.ok) {
-    throw new Error(`${opts.method || 'GET'} ${path} -> ${res.status} ${await res.text()}`);
+  let res;
+  try {
+    res = await fetch(`${api}${path}`, {
+      ...opts,
+      headers: { ...auth, ...(opts.headers || {}) },
+    });
+  } catch {
+    throw new Error('Review API request failed.');
   }
-  return res.status === 204 ? null : res.json();
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw Object.assign(new Error(`Review API returned HTTP ${res.status}.`), { status: res.status });
+  }
+  try {
+    return res.status === 204 ? null : await res.json();
+  } catch {
+    throw new Error('Review API response was invalid.');
+  }
+};
+
+// Numeric pages stay on the configured API origin; never follow arbitrary links
+// carrying the installation token. A failed/incomplete lookup aborts discovery.
+const githubComments = async (api, token, path) => {
+  const comments = [];
+  for (let page = 1; page <= 1000; page += 1) {
+    const batch = await apiRequest(api, 'github', token, `${path}?per_page=100&page=${page}`);
+    if (!Array.isArray(batch)) throw new Error('Invalid GitHub comments response');
+    comments.push(...batch);
+    if (batch.length < 100) return comments;
+  }
+  throw new Error('GitHub comment pagination limit exceeded');
 };
 
 // Gitea has no `/pulls/{n}/comments` collection: review comments hang off each
@@ -334,8 +479,8 @@ const giteaReviewComments = async (api, token, repo, pr, botLogin) => {
         `/repos/${repo}/pulls/${pr}/reviews/${review.id}/comments`,
       );
       comments.push(...(list || []));
-    } catch (err) {
-      console.error(`gitea review ${review.id} comments failed (${err.message})`);
+    } catch {
+      throw new Error('Gitea review comment discovery failed.');
     }
   }
   return comments;
@@ -343,8 +488,8 @@ const giteaReviewComments = async (api, token, repo, pr, botLogin) => {
 
 const existingComments = async (api, provider, token, repo, pr) => {
   if (provider !== 'gitea') {
-    const list = await apiRequest(api, provider, token, `/repos/${repo}/pulls/${pr}/comments?per_page=100`);
-    return (list || []).filter((comment) => comment.user?.type === 'Bot');
+    const list = await githubComments(api, token, `/repos/${repo}/pulls/${pr}/comments`);
+    return list.filter((comment) => ownedGithubComment(comment));
   }
   const list = await giteaReviewComments(api, token, repo, pr, process.env.GITEA_BOT_LOGIN || '');
   return (list || []).map((comment) => ({
@@ -386,7 +531,7 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok || json.errors) {
-      throw new Error(`${res.status} ${JSON.stringify(json.errors || json)}`);
+      throw Object.assign(new Error('Review thread API request failed.'), { status: res.status });
     }
     return json.data;
   };
@@ -400,7 +545,8 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
              nodes {
                id isResolved isOutdated
                comments(first: 20) {
-                 nodes { author { login } path line originalLine startLine originalStartLine }
+                 nodes { author { login __typename } path line originalLine startLine originalStartLine }
+                 pageInfo { hasNextPage }
                }
              }
            }
@@ -422,8 +568,9 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
 
   for (const thread of threads) {
     if (thread.isResolved || !thread.isOutdated) continue;
-    const authors = (thread.comments?.nodes || []).map((comment) => comment.author?.login);
-    const ours = authors.length > 0 && authors.every((login) => sameLogin(login, botLogin));
+    const authors = (thread.comments?.nodes || []).map((comment) => comment.author);
+    const ours = thread.comments?.pageInfo?.hasNextPage === false && authors.length > 0
+      && authors.every((author) => author?.__typename === 'Bot' && sameLogin(author.login, botLogin));
     if (!ours || covered(thread)) {
       result.skipped += 1;
       continue;
@@ -439,8 +586,8 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
         { id: thread.id },
       );
       result.resolved += 1;
-    } catch (err) {
-      console.error(`resolve_outdated: failed for ${thread.id}: ${err.message}`);
+    } catch {
+      console.error('resolve_outdated: thread could not be resolved.');
     }
   }
   if (result.resolved || result.wouldResolve) {
@@ -458,10 +605,10 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
 export const checkpointFrom = (data, env = process.env) => {
   const coverage = data?.manifest?.coverage;
   const failed = Array.isArray(coverage?.failed) ? coverage.failed : [];
-  const status = String(data?.status || '');
-  const complete = Boolean(coverage) && failed.length === 0 && status !== 'partial' && status !== 'failed';
+  const complete = Array.isArray(coverage?.failed) && failed.length === 0
+    && reportStatus(data) === 'Complete';
   if (!complete || String(env.OCR_CHECKPOINT || 'true') === 'false') return null;
-  if (!env.OCR_REVIEWED_HEAD || !env.OCR_BASE_SHA) return null;
+  if (!validSha(env.OCR_REVIEWED_HEAD) || !validSha(env.OCR_BASE_SHA)) return null;
   return { head: env.OCR_REVIEWED_HEAD, base: env.OCR_BASE_SHA };
 };
 
@@ -471,20 +618,28 @@ const flag = (env, name, fallback = true) => {
   return value !== 'false' && value !== '0' && value !== 'no';
 };
 
+const ownedSticky = (comment, provider) => provider === 'gitea'
+  ? Boolean(process.env.GITEA_BOT_LOGIN) && comment.user?.login === process.env.GITEA_BOT_LOGIN
+  : ownedGithubComment(comment);
+
 const findSticky = async (api, provider, token, repo, pr) => {
-  const issueComments = await apiRequest(api, provider, token, `/repos/${repo}/issues/${pr}/comments?per_page=100`);
-  return (issueComments || []).find((comment) => String(comment.body || '').includes(MARKER));
+  const issueComments = provider === 'gitea'
+    ? await apiRequest(api, provider, token, `/repos/${repo}/issues/${pr}/comments?per_page=100`)
+    : await githubComments(api, token, `/repos/${repo}/issues/${pr}/comments`);
+  return (issueComments || []).find((comment) => ownedSticky(comment, provider)
+    && String(comment.body || '').split(/\r?\n/).includes(MARKER));
 };
 
 const writeSticky = async (api, provider, token, repo, pr, sticky, body) => {
   if (sticky) {
-    await apiRequest(api, provider, token, `/repos/${repo}/issues/comments/${sticky.id}`, {
+    if (!ownedSticky(sticky, provider)) throw new Error('Refusing to update an unowned summary');
+    return apiRequest(api, provider, token, `/repos/${repo}/issues/comments/${sticky.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ body }),
     });
   } else {
-    await apiRequest(api, provider, token, `/repos/${repo}/issues/${pr}/comments`, {
+    return apiRequest(api, provider, token, `/repos/${repo}/issues/${pr}/comments`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ body }),
@@ -501,15 +656,15 @@ const sendReport = async (payload) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-  } catch (err) {
-    console.error(`report failed: ${err.message}`);
+  } catch {
+    console.error('report failed: receiver unavailable.');
   }
 };
 
 // `post-review.mjs --carry-forward`: the head was rebased without changing its
 // patch. Update the existing sticky summary instead of posting a review; exit
 // non-zero when there is no summary to carry, so run-review.sh reviews instead.
-async function carryForward({ api, provider, token, repo, pr }) {
+async function carryForward({ api, provider, token, repo, pr, style }) {
   const head = process.env.OCR_REVIEWED_HEAD;
   const base = process.env.OCR_BASE_SHA;
   const previousHead = process.env.CHECKPOINT_SHA;
@@ -522,13 +677,21 @@ async function carryForward({ api, provider, token, repo, pr }) {
     console.error('carry-forward: no sticky summary to carry forward');
     process.exit(1);
   }
-  const body = carryForwardSummary(sticky.body, { head, base, previousHead });
+  const body = carryForwardSummary(sticky.body, { head, base, previousHead,
+    fromRef: process.env.OCR_FROM_REF, style });
   await writeSticky(api, provider, token, repo, pr, sticky, body);
   await sendReport({ repo, pr: Number(pr), status: 'carried', tokens: 0, findings: 0, posted: 0 });
   console.error(`carry-forward: summary checkpoint moved ${String(previousHead).slice(0, 7)} -> ${head.slice(0, 7)}`);
 }
 
 export async function main() {
+  const args = process.argv.slice(2);
+  const styleFlag = ['--native', '--extended'].includes(args[0]) ? args.shift().slice(2) : undefined;
+  const style = styleFlag ?? (process.env.OCR_REPORT_STYLE || 'native');
+  if (!['native', 'extended'].includes(style) || args.length > 1
+      || (args[0]?.startsWith('--') && args[0] !== '--carry-forward')) {
+    throw new Error('Invalid report style or arguments.');
+  }
   const provider = process.env.GIT_PROVIDER || 'github';
   const api = provider === 'gitea'
     ? (process.env.GITEA_API_URL || '').replace(/\/$/, '')
@@ -536,39 +699,43 @@ export async function main() {
   const token = process.env.GIT_TOKEN;
   const repo = process.env.REPO;
   const pr = process.env.PR_NUMBER;
-  const sha = process.env.HEAD_SHA;
+  const sha = process.env.OCR_REVIEWED_HEAD || process.env.HEAD_SHA;
 
   if (!token || !repo || !pr || !sha || !api) {
     console.error(`post-review: missing token/REPO/PR_NUMBER/HEAD_SHA/api (provider=${provider})`);
     process.exit(1);
   }
+  if (provider !== 'gitea' && !appId(process.env.OCR_GITHUB_APP_ID) && !process.env.OCR_BOT_LOGIN) {
+    throw new Error('GitHub publication requires OCR_GITHUB_APP_ID or OCR_BOT_LOGIN');
+  }
+  if (provider === 'gitea' && !process.env.GITEA_BOT_LOGIN) {
+    const user = await apiRequest(api, provider, token, '/user');
+    if (typeof user?.login !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(user.login)) {
+      throw new Error('Gitea authenticated identity was invalid.');
+    }
+    process.env.GITEA_BOT_LOGIN = user.login;
+  }
 
-  if (process.argv[2] === '--carry-forward') {
-    await carryForward({ api, provider, token, repo, pr });
+  if (args[0] === '--carry-forward') {
+    await carryForward({ api, provider, token, repo, pr, style });
     return;
   }
 
-  const resultPath = process.argv[2] || '/tmp/result.json';
+  const resultPath = args[0] || '/tmp/result.json';
   const data = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
   const findings = Array.isArray(data.comments) ? data.comments : [];
 
-  // Nits once: the first review of a PR may open nit threads; every later one
-  // (any push after a summary exists) opens threads only for Important findings
-  // and lists its nits in the summary. Otherwise each fix commit draws a fresh
-  // round of up to OCR_MAX_NITS threads and the review never converges.
-  let sticky = null;
-  try {
-    sticky = await findSticky(api, provider, token, repo, pr);
-  } catch (err) {
-    console.error(`sticky lookup failed (${err.message}); treating as the first review`);
-  }
+  // Only low-severity GitHub findings are subject to the historical nits-once
+  // policy. Medium and unknown findings remain inline unless explicitly routed.
+  let sticky = await findSticky(api, provider, token, repo, pr);
   const prior = previousRound(sticky?.body);
-  const ranModel = !/no items were selected/i.test(String(data.message || ''));
+  const ranModel = !['Skipped', 'Failed'].includes(reportStatus(data));
   const round = ranModel ? prior + 1 : prior;
   const nitsSummaryOnly = prior >= 1 && flag(process.env, 'OCR_NITS_FIRST_ROUND_ONLY');
   if (nitsSummaryOnly) console.error(`round ${round}: nits go to the summary only`);
 
-  const { inline: selected, deferred } = normalizeFindings(findings, {
+  const { inline: selected, deferred, admitted, excluded, duplicates } = normalizeFindings(findings, {
+    provider,
     maxNits: nitsSummaryOnly ? 0 : Number(process.env.OCR_MAX_NITS || 3),
     // Off by default: on prose-heavy repos and doc reviews a correct Important
     // finding often quotes no code, so the heuristic would demote it.
@@ -579,7 +746,16 @@ export async function main() {
       .map((value) => value.trim())
       .filter(Boolean),
   });
-  let inline = toInlineComments(selected, { provider });
+  let inline = [];
+  const failed = [];
+  const publicationWarnings = [];
+  for (const finding of selected) {
+    const comments = toInlineComments([finding], { provider, style });
+    if (comments.length) inline.push(...comments);
+    else failed.push({ path: finding.path, line: finding.start_line ?? finding.end_line,
+      body: commentBody(finding, { provider, style }) });
+  }
+  let suppressed = 0;
 
   if (String(process.env.OCR_INCREMENTAL || 'true') !== 'false') {
     try {
@@ -587,12 +763,17 @@ export async function main() {
       const before = inline.length;
       inline = provider === 'gitea'
         ? filterIncrementalByBody(inline, botComments)
-        : filterIncremental(inline, botComments);
+        : filterIncremental(inline, botComments, selected);
+      suppressed = before - inline.length;
       if (inline.length !== before) {
         console.error(`incremental: skipped ${before - inline.length} already-posted finding(s)`);
       }
-    } catch (err) {
-      console.error(`incremental lookup failed (${err.message}); posting all`);
+    } catch {
+      console.error('incremental lookup failed; inline publication withheld.');
+      publicationWarnings.push({ code: 'dedupe_unavailable',
+        message: 'Previous review comments could not be inspected; duplicate detection was unavailable. Inline publication was withheld.' });
+      failed.push(...inline);
+      inline = [];
     }
   }
 
@@ -602,55 +783,79 @@ export async function main() {
     body: JSON.stringify({ commit_id: sha, event: 'COMMENT', body: '', comments }),
   });
 
-  const failed = [];
   let posted = 0;
-  for (const batch of chunk(inline, 50)) {
+  const batches = chunk(inline, 50);
+  const uncertain = () => publicationWarnings.push({ code: 'publication_uncertain',
+    message: 'Inline publication outcome is uncertain; some findings may already exist. No automatic replay was attempted. Inspect existing comments before retrying.' });
+  publication: for (const [index, batch] of batches.entries()) {
     try {
       await postReview(batch);
       posted += batch.length;
     } catch (err) {
-      console.error(`batch of ${batch.length} failed (${err.message}); retrying one by one`);
-      for (const item of batch) {
+      if (![400, 422].includes(err.status)) {
+        uncertain();
+        failed.push(...batches.slice(index).flat());
+        break;
+      }
+      if (batch.length === 1) {
+        failed.push(...batch);
+        continue;
+      }
+      console.error('batch validation rejected; submitting findings individually.');
+      for (const [itemIndex, item] of batch.entries()) {
         try {
           await postReview([item]);
           posted += 1;
         } catch (singleErr) {
-          console.error(`inline failed for ${item.path}:${item.line}: ${singleErr.message}`);
+          if (![400, 422].includes(singleErr.status)) {
+            uncertain();
+            failed.push(...batch.slice(itemIndex), ...batches.slice(index + 1).flat());
+            break publication;
+          }
+          console.error('inline validation rejected; finding retained in summary.');
           failed.push(item);
         }
       }
     }
   }
 
-  const checkpoint = checkpointFrom(data);
+  const publicationIncomplete = failed.length > 0 || publicationWarnings.length > 0;
+  // Re-read: another job may have created the summary. Failed discovery must
+  // not create a duplicate. Only an owned, current checkpoint may be retained
+  // when publication fails; core failure still clears it.
+  const current = await findSticky(api, provider, token, repo, pr);
+  const priorCheckpoint = /^<!-- ocr-checkpoint: ([0-9a-f]{7,40}) base=([0-9a-f]{7,40}) -->$/im
+    .exec(String(current?.body || ''));
+  const checkpoint = !publicationIncomplete ? checkpointFrom(data)
+    : reportStatus(data) === 'Complete' && priorCheckpoint
+      ? { head: priorCheckpoint[1], base: priorCheckpoint[2] } : null;
 
   const summaryBody = buildSummary({
-    data, posted, total: findings.length, failed, deferred, checkpoint, round, nitsSummaryOnly,
+    data, posted, total: admitted.length, admitted, suppressed, excluded, duplicates,
+    failed, deferred, checkpoint, round, nitsSummaryOnly, context: process.env, publicationWarnings, style,
   });
-  // Re-read: the sticky may have been created since the lookup above (two jobs
-  // for one PR), and a failed lookup must not create a second summary.
-  const current = await findSticky(api, provider, token, repo, pr);
-  await writeSticky(api, provider, token, repo, pr, current, summaryBody);
-  sticky = current;
+  const written = await writeSticky(api, provider, token, repo, pr, current, summaryBody);
+  sticky = current || written;
 
-  try {
+  if (reportStatus(data) === 'Complete' && !publicationIncomplete) try {
     let botLogin = sticky?.user?.login;
     if (!botLogin) {
-      const after = await apiRequest(api, provider, token, `/repos/${repo}/issues/${pr}/comments?per_page=100`);
-      botLogin = (after || []).find((comment) => String(comment.body || '').includes(MARKER))
-        ?.user?.login;
+      const after = await findSticky(api, provider, token, repo, pr);
+      botLogin = after?.user?.login;
     }
+    // Response identity must be admitted by the same REST ownership boundary.
+    if (provider !== 'gitea' && sticky?.user && !ownedGithubComment(sticky)) botLogin = undefined;
     await resolveOutdated({
       provider,
       token,
       repo,
       pr,
-      findings: toInlineComments([...selected, ...deferred], { provider }),
+      findings: toInlineComments([...selected, ...deferred], { provider, style }),
       botLogin,
       mode: process.env.OCR_RESOLVE_OUTDATED || 'false',
     });
-  } catch (err) {
-    console.error(`resolve_outdated skipped: ${err.message}`);
+  } catch {
+    console.error('resolve_outdated skipped: thread discovery unavailable.');
   }
 
   await sendReport({
@@ -659,20 +864,20 @@ export async function main() {
     status: data.status || 'success',
     tokens: data.summary?.total_tokens,
     elapsed: data.summary?.elapsed,
-    findings: findings.length,
+    findings: admitted.length,
     posted,
   });
 
   console.error(
     `posted ${posted}/${inline.length} inline comments; summary ${sticky ? 'updated' : 'created'}`,
   );
-  if (inline.length > 0 && posted === 0) process.exit(1);
+  if (publicationIncomplete) throw new Error('Review publication incomplete; findings retained in summary.');
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
-  main().catch((err) => {
-    console.error(err);
+  main().catch(() => {
+    console.error('post-review: publication failed.');
     process.exit(1);
   });
 }

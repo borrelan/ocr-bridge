@@ -14,3 +14,8 @@ jobs:
           node-version: "24"
       - name: Unit tests
         run: npm test
+
+      - name: Publication guard
+        run: python3 scripts/check-publication.py
+      - name: Publication and deployment regressions
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
