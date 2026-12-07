@@ -24,10 +24,12 @@ let cachedPrivateKey;
 let cachedApp;
 
 export const config = () => {
-  const app = loadApp();
+  const setupMode = process.env.OCR_SETUP_MODE === 'true';
+  const app = setupMode ? {} : loadApp();
   const runner = process.env.OCR_RUNNER || 'kubernetes';
   if (!['kubernetes', 'docker'].includes(runner)) throw new Error('Unsupported OCR_RUNNER');
   return {
+    setupMode,
     runner,
     appId: app.appId,
     botLogin: process.env.OCR_BOT_LOGIN || app.botLogin || '',
@@ -565,11 +567,24 @@ async function handle(provider, event, payload, runner) {
   }
 }
 
-export function createServer({ runner = new KubernetesRunner(config(), resolveJobEnv) } = {}) {
+export function createServer({ runner, setupMode = false } = {}) {
+  if (!setupMode && !runner) runner = new KubernetesRunner(config(), resolveJobEnv);
   return http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/healthz') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok');
+      return;
+    }
+    if (req.method === 'GET' && (req.url === '/' || req.url === '/readyz')) {
+      const ready = !setupMode && !runner.fatal && !runner.closing && runner.ready !== false;
+      res.writeHead(req.url === '/readyz' && !ready ? 503 : 200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ status: setupMode ? 'setup_required' : ready ? 'ready' : 'unavailable', reviews_enabled: ready }));
+      return;
+    }
+    if (setupMode) {
+      const known = req.url === '/webhook' || req.url === '/report' || req.url === '/metrics';
+      res.writeHead(known ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ status: known ? 'setup_required' : 'not_found', reviews_enabled: false }));
       return;
     }
     if (req.method === 'GET' && req.url === '/metrics') {
@@ -683,38 +698,50 @@ export async function createRunner(cfg = config()) {
 
 export async function main() {
   const cfg = config();
-  const required = {
-    OCR_JOB_IMAGE: cfg.jobImage,
-    OCR_LLM_URL: cfg.llmUrl,
-    OCR_LLM_MODEL: cfg.llmModel,
-  };
-  if (cfg.runner === 'docker') required.OCR_DATA_ROOT = cfg.root;
-  if (cfg.providers.includes('github')) {
-    required.GITHUB_APP_ID = cfg.appId;
-    required.GITHUB_WEBHOOK_SECRET = cfg.webhookSecret;
-  }
-  if (cfg.providers.includes('gitea')) {
-    required.GITEA_API_URL = cfg.giteaApiUrl;
-    required.GITEA_TOKEN = cfg.giteaToken;
-    required.GITEA_WEBHOOK_SECRET = cfg.giteaWebhookSecret;
-  }
-  if (cfg.runner === 'docker' && !cfg.allowedOwners.length && !cfg.allowedRepos.length) {
-    throw new Error('Set OCR_ALLOWED_OWNERS or OCR_ALLOWED_REPOSITORIES before accepting webhooks');
-  }
-  for (const [key, value] of Object.entries(required)) {
-    if (!value) {
-      console.error(`fatal: missing ${key}`);
-      process.exit(1);
+  let runner;
+  if (!cfg.setupMode) {
+    const required = {
+      OCR_JOB_IMAGE: cfg.jobImage,
+      OCR_LLM_URL: cfg.llmUrl,
+      OCR_LLM_MODEL: cfg.llmModel,
+    };
+    if (cfg.runner === 'docker') required.OCR_DATA_ROOT = cfg.root;
+    if (cfg.providers.includes('github')) {
+      required.GITHUB_APP_ID = cfg.appId;
+      required.GITHUB_WEBHOOK_SECRET = cfg.webhookSecret;
     }
+    if (cfg.providers.includes('gitea')) {
+      required.GITEA_API_URL = cfg.giteaApiUrl;
+      required.GITEA_TOKEN = cfg.giteaToken;
+      required.GITEA_WEBHOOK_SECRET = cfg.giteaWebhookSecret;
+    }
+    if (cfg.runner === 'docker' && !cfg.allowedOwners.length && !cfg.allowedRepos.length) {
+      throw new Error('Set OCR_ALLOWED_OWNERS or OCR_ALLOWED_REPOSITORIES before accepting webhooks');
+    }
+    for (const [key, value] of Object.entries(required)) {
+      if (!value) {
+        console.error(`fatal: missing ${key}`);
+        process.exit(1);
+      }
+    }
+    // Never persist GitHub installation tokens or the inference key in queued metadata.
+    runner = await createRunner(cfg);
+    await runner.init();
   }
-  // Never persist GitHub installation tokens or the inference key in queued metadata.
-  const runner = await createRunner(cfg);
-  await runner.init();
-  const server = createServer({ runner });
-  server.listen(cfg.port, cfg.host, () => log(`listening on ${cfg.host}:${cfg.port}`));
+  const server = createServer({ runner, setupMode: cfg.setupMode });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(cfg.port, cfg.host, () => { server.removeListener('error', reject); resolve(); });
+    });
+  } catch (error) {
+    await runner?.close();
+    throw error;
+  }
+  log(`listening on ${cfg.host}:${cfg.port}`, cfg.setupMode ? 'setup required; reviews disabled' : 'reviews enabled');
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, async () => {
     server.close();
-    await runner.close();
+    await runner?.close();
   });
 }
 

@@ -54,6 +54,20 @@ is not a new flag added to the upstream OCR binary.
 
 ## GitHub App and publication
 
+To make the HTTP origin reachable before App registration, set
+`OCR_SETUP_MODE=true` and start the same receiver. This explicit setup state
+does not read App credentials, initialize the worker runner, accept webhooks or
+record reports. `GET /` reports `setup_required` and `reviews_enabled: false`;
+`GET /healthz` returns 200, while `/readyz` and `/webhook` return 503. This allows
+tunnel connectivity to be checked without presenting review readiness.
+Install the App credentials, set `OCR_SETUP_MODE=false`, and restart the receiver
+to enable the normal authenticated review path. Setup mode is off by default.
+
+For a tunnel connector on another machine, set `OCR_HOST` to the receiver's LAN
+address and use `http://<receiver-lan-address>:<PORT>` as its origin. Only publish
+the webhook path; root, health, readiness, report and metrics endpoints remain
+internal. A connector does not need to run on every worker host.
+
 Set `GITREVIEW_PUBLIC_URL` and run `npm run app:setup`. The operator visits the
 helper's loopback URL, confirms the manifest at GitHub, and installs the App on
 selected repositories. The helper stores the one-time conversion, private key
