@@ -142,6 +142,10 @@ test('receiver-generated Docker jobs preserve runtime-owned update protection', 
   assert.equal((await f.read(input.name)).job.env.some(item => item.name === 'OCR_NO_UPDATE'), false);
   const args = (await f.events()).find(event => event.type === 'create').args;
   assert.equal(args.filter(value => value === 'OCR_NO_UPDATE=1').length, 1);
+  const deadlines = args.filter(value => value.startsWith('OCR_JOB_DEADLINE_AT='));
+  assert.equal(deadlines.length, 1);
+  assert.equal(Number(deadlines[0].split('=')[1]), Date.parse((await f.read(input.name)).startedAt) + runner.deadlineSeconds * 1000);
+  await assert.rejects(runner.enqueue(job('ocr-forged-deadline', { env: [{ name: 'OCR_JOB_DEADLINE_AT', value: '0' }] })), { code: 'reserved_env' });
 });
 
 test('Docker env-file receives a real stdin pipe and shell-looking values stay literal', { timeout: 10000 }, async t => {

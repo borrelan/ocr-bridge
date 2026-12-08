@@ -7,5 +7,6 @@
 !src/comment-identity.mjs
 !src/local-runner.mjs
 !src/run-review.sh
+!src/run-command.mjs
 !src/post-review.mjs
 !src/git-shim.sh

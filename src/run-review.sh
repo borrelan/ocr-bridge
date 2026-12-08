@@ -10,7 +10,7 @@
 #           OCR_RESOLVE_OUTDATED, OCR_CHECKPOINT, CHECKPOINT_SHA, CHECKPOINT_BASE_SHA,
 #           OCR_SKIP_UNCHANGED_REBASE, OCR_SEVERITY_RUBRIC, OCR_NITS_FIRST_ROUND_ONLY,
 #           OCR_DEMOTE_UNQUOTED_IMPORTANT, OCR_TMPDIR, OCR_WORKDIR, OCR_POSTER.
-set -uo pipefail
+set -Eeuo pipefail
 
 log() { printf '[ocr-job] %s\n' "$*" >&2; }
 
@@ -37,6 +37,35 @@ esac
 TMPD="${OCR_TMPDIR:-/tmp}"
 POSTER="${OCR_POSTER:-/usr/local/bin/post-review.mjs}"
 export OCR_TMPDIR="$TMPD"
+COMMAND=(node "$(dirname "${BASH_SOURCE[0]}")/run-command.mjs")
+
+publish_failure() {
+  trap - ERR
+  local code="${1:-review_execution_failed}"
+  node - "$TMPD/result.json" "$code" <<'FAILURE'
+const fs = require('node:fs');
+fs.writeFileSync(process.argv[2], JSON.stringify({
+  status: 'failed', message: 'Review could not complete', comments: [],
+  warnings: [{ code: process.argv[3], message: process.argv[3] === 'review_deadline_exceeded'
+    ? 'The job budget expired before review completion.'
+    : 'Review execution failed; retained logs are available to the operator.' }],
+  manifest: { coverage: { failed: [] } },
+}));
+FAILURE
+  node "$POSTER" "$TMPD/result.json"
+  exit 1
+}
+
+MAIN_SHELL_PID=$BASHPID
+preparation_failed() {
+  local rc=$?
+  trap - ERR
+  if [ "$BASHPID" != "$MAIN_SHELL_PID" ]; then return "$rc"; fi
+  log 'review preparation failed'
+  if [ "$rc" = 124 ]; then publish_failure review_deadline_exceeded; fi
+  publish_failure review_preparation_failed
+}
+trap preparation_failed ERR
 
 # ocr config set writes under $HOME; keep it writable and ephemeral.
 export HOME="$TMPD/ocr-home"
@@ -96,15 +125,9 @@ git remote add origin "${GIT_SCHEME}://${GIT_HOST}/${REPO}.git"
 
 log "provider ${PROVIDER} (${GIT_SCHEME}://${GIT_HOST})"
 log "fetching ${REPO} ${BASE_REF} and PR #${PR_NUMBER}"
-if ! git fetch -q --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"; then
-  log "failed to fetch base ref ${BASE_REF}"
-  exit 1
-fi
-if ! git fetch -q --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-${PR_NUMBER}"; then
-  log "failed to fetch refs/pull/${PR_NUMBER}/head"
-  exit 1
-fi
-git checkout -q "refs/remotes/origin/pr-${PR_NUMBER}"
+"${COMMAND[@]}" git fetch -q --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+"${COMMAND[@]}" git fetch -q --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-${PR_NUMBER}"
+"${COMMAND[@]}" git checkout -q "refs/remotes/origin/pr-${PR_NUMBER}"
 
 BASE_SHA="$(git rev-parse "origin/${BASE_REF}")"
 REVIEWED_HEAD="$(git rev-parse "refs/remotes/origin/pr-${PR_NUMBER}")"
@@ -126,7 +149,7 @@ patch_id() {
 
 ensure_commit() {
   git cat-file -e "$1^{commit}" 2>/dev/null \
-    || git fetch -q --no-tags origin "$1" >/dev/null 2>&1 || true
+    || "${COMMAND[@]}" git fetch -q --no-tags origin "$1" >/dev/null 2>&1 || true
   git cat-file -e "$1^{commit}" 2>/dev/null
 }
 
@@ -165,7 +188,7 @@ FROM_REF="origin/${BASE_REF}"
 if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
   && [ "$BASE_SHA" = "${CHECKPOINT_BASE_SHA}" ] && [ "$REVIEWED_HEAD" = "$HEAD_SHA" ]; then
   if ! git cat-file -e "${CHECKPOINT_SHA}^{commit}" 2>/dev/null; then
-    git fetch -q --no-tags origin "${CHECKPOINT_SHA}" >/dev/null 2>&1 || true
+    "${COMMAND[@]}" git fetch -q --no-tags origin "${CHECKPOINT_SHA}" >/dev/null 2>&1 || true
   fi
   if git cat-file -e "${CHECKPOINT_SHA}^{commit}" 2>/dev/null \
     && git merge-base --is-ancestor "${CHECKPOINT_SHA}" "$REVIEWED_HEAD" 2>/dev/null; then
@@ -274,7 +297,7 @@ fi
 [ -n "${OCR_MAX_TOOLS:-}" ] && TUNING_ARGS+=(--max-tools "${OCR_MAX_TOOLS}")
 
 do_review() {
-  ocr review \
+  "${COMMAND[@]}" --interrupt ocr review \
     --from "${FROM_REF}" \
     --to "origin/pr-${PR_NUMBER}" \
     --format json \
@@ -287,11 +310,12 @@ do_review() {
     >"$TMPD/ocr.stdout" 2>"$TMPD/ocr.stderr"
 }
 
+trap - ERR
 set +e
 do_review
 rc=$?
 if [ "${rc}" -ne 0 ] || [ ! -s "$TMPD/result.json" ]; then
-  if [ -n "${OCR_LLM_FALLBACK_MODEL:-}" ]; then
+  if [ -n "${OCR_LLM_FALLBACK_MODEL:-}" ] && [ "$rc" != 124 ] && [ "$rc" != 130 ] && [ "$rc" != 137 ] && [ "$rc" != 143 ]; then
     log "primary review failed (rc=${rc}); retrying with ${OCR_LLM_FALLBACK_MODEL}"
     ocr config set llm.model "${OCR_LLM_FALLBACK_MODEL}"
     do_review
@@ -302,16 +326,10 @@ set -e
 
 tail -n 40 "$TMPD/ocr.stderr" >&2 || true
 
-if [ ! -s "$TMPD/result.json" ]; then
+if ! node -e 'try { const v=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(!v || typeof v!=="object" || Array.isArray(v)) process.exit(1); } catch { process.exit(1); }' "$TMPD/result.json"; then
   log "no result JSON produced (ocr rc=${rc})"
-  node -e '
-    require("fs").writeFileSync(process.env.OCR_TMPDIR + "/result.json", JSON.stringify({
-      status: "failed", message: "Review could not complete", comments: [],
-      warnings: [{ code: "review_execution_failed", message: "Review execution failed; retained logs are available to the operator." }],
-      manifest: { coverage: { failed: [] } }
-    }));'
-  node "$POSTER" "$TMPD/result.json"
-  exit 1
+  if [ "$rc" = 124 ]; then publish_failure review_deadline_exceeded; fi
+  publish_failure review_execution_failed
 fi
 
 log "posting review (ocr rc=${rc})"

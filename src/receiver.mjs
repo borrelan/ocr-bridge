@@ -545,9 +545,19 @@ async function handle(provider, event, payload, runner) {
     if (!number) return;
     const token = isGitea ? cfg.giteaToken : await installationToken(repo, cfg);
     const pr = await providerFetch(cfg, provider, token, `/repos/${repo}/pulls/${number}`);
+    const acknowledge = async () => {
+      if (isGitea || !Number.isSafeInteger(payload.comment?.id)) return;
+      try {
+        await providerFetch(cfg, provider, token, `/repos/${repo}/issues/comments/${payload.comment.id}/reactions`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: 'eyes' }),
+          signal: AbortSignal.timeout(3000),
+        });
+      } catch (error) { log('review acknowledgment failed', error.code || error.name || 'error'); }
+    };
     if (await runner.inFlight(repo, number, pr.head.sha)) {
       metrics.ignored += 1;
       log('review already running for', repo, `#${number}`, pr.head.sha.slice(0, 7));
+      await acknowledge();
       return;
     }
     await createJob({
@@ -561,6 +571,7 @@ async function handle(provider, event, payload, runner) {
       prTitle: pr.title,
       prBody: pr.body,
     }, runner);
+    await acknowledge();
   }
 }
 

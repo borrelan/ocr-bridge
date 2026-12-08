@@ -27,6 +27,62 @@ import { KubernetesRunner, buildKubernetesJob } from './kubernetes-runner.mjs';
 
 process.env.OCR_ALLOWED_OWNERS = 'o,acme';
 
+test('human review comments acknowledge only durable admission; reaction failures never replay work', async t => {
+  const keys = ['GITHUB_APP_ID', 'GITHUB_WEBHOOK_SECRET', 'GITHUB_APP_PRIVATE_KEY_PATH', 'GITHUB_API_URL',
+    'OCR_PROVIDERS', 'OCR_JOB_IMAGE', 'OCR_LLM_URL', 'OCR_LLM_MODEL', 'OCR_ALLOWED_OWNERS'];
+  const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+  t.after(() => { for (const key of keys) { if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]; } resetSecrets(); });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-human-'));
+  const key = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = path.join(root, 'key.pem');
+  fs.writeFileSync(pem, key.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  const events = []; let reactionFails = false, reactionHangs = false, enqueueFails = false, active = false;
+  const github = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/repos/o/r/installation') return res.end('{"id":1}');
+    if (req.url === '/app/installations/1/access_tokens') return res.end('{"token":"fixture"}');
+    if (req.url === '/repos/o/r/pulls/7') return res.end(JSON.stringify({ base: { ref: 'main' }, head: { sha: 'a'.repeat(40) } }));
+    if (req.url === '/repos/o/r/issues/comments/12/reactions') {
+      let body = ''; req.on('data', chunk => { body += chunk; });
+      req.on('end', () => { events.push(['reaction', JSON.parse(body)]); if (reactionHangs) return; res.statusCode = reactionFails ? 503 : 201; res.end('{}'); });
+      return;
+    }
+    res.statusCode = 404; res.end('{}');
+  });
+  await new Promise(resolve => github.listen(0, '127.0.0.1', resolve));
+  Object.assign(process.env, { GITHUB_APP_ID: '1', GITHUB_WEBHOOK_SECRET: 'whsec',
+    GITHUB_APP_PRIVATE_KEY_PATH: pem, GITHUB_API_URL: `http://127.0.0.1:${github.address().port}`,
+    OCR_PROVIDERS: 'github', OCR_JOB_IMAGE: 'fixture', OCR_LLM_URL: 'http://llm.invalid/v1',
+    OCR_LLM_MODEL: 'fixture', OCR_ALLOWED_OWNERS: 'o' });
+  resetSecrets();
+  const receiver = createServer({ runner: { inFlight: async () => active, enqueue: async job => {
+    if (enqueueFails) throw new Error('unavailable'); events.push(['durable']); return { created: true, name: job.name };
+  } } });
+  await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
+  t.after(() => { receiver.closeAllConnections(); receiver.close(); github.closeAllConnections(); github.close(); resetSecrets(); fs.rmSync(root, { recursive: true, force: true }); });
+  const send = async (association = 'MEMBER') => {
+    const body = JSON.stringify({ action: 'created', repository: { full_name: 'o/r' }, issue: { number: 7, pull_request: {} },
+      comment: { id: 12, body: '/review', user: { login: 'human', type: 'User' }, author_association: association } });
+    return fetch(`http://127.0.0.1:${receiver.address().port}/webhook`, { method: 'POST',
+      headers: { 'x-github-event': 'issue_comment', 'x-hub-signature-256': 'sha256=' + crypto.createHmac('sha256', 'whsec').update(body).digest('hex') }, body });
+  };
+  assert.equal((await send()).status, 202);
+  assert.deepEqual(events, [['durable'], ['reaction', { content: 'eyes' }]]);
+  events.length = 0; active = true;
+  assert.equal((await send()).status, 202);
+  assert.deepEqual(events, [['reaction', { content: 'eyes' }]], 'duplicate attaches to the existing review');
+  events.length = 0; active = false; reactionFails = true;
+  assert.equal((await send()).status, 202);
+  assert.equal(events.filter(e => e[0] === 'durable').length, 1);
+  events.length = 0; reactionHangs = true;
+  const started = Date.now(); assert.equal((await send()).status, 202);
+  assert.ok(Date.now() - started < 5000, 'a stalled reaction must not hold accepted work open');
+  assert.equal(events.filter(e => e[0] === 'durable').length, 1);
+  events.length = 0; enqueueFails = true;
+  assert.equal((await send()).status, 503); assert.deepEqual(events, []);
+  assert.equal((await send('NONE')).status, 202); assert.deepEqual(events, []);
+});
+
 test('upstream defaults select Kubernetes without Docker or NFS configuration', async () => {
   const keys = ['OCR_RUNNER', 'OCR_DATA_ROOT', 'PORT', 'OCR_HOST', 'OCR_PROVIDERS',
     'OCR_CONCURRENCY', 'OCR_JOB_DEADLINE_SECONDS'];
@@ -83,11 +139,15 @@ test('checkpoint discovery admits only owned App summaries and requires complete
 
 test('Kubernetes adapter owns update protection and refuses job or credential overrides', () => {
   const input = { name: 'ocr-fixture', repo: 'owner/repo', pr: 7, head: 'a'.repeat(40),
-    env: [{ name: 'OCR_NO_UPDATE', value: '0' }, { name: 'OCR_MANUAL_REVIEW', value: 'true' }] };
-  const built = buildKubernetesJob(input, { jobImage: 'review:test' }, { OCR_NO_UPDATE: '0', GIT_TOKEN: 'fixture' });
+    env: [{ name: 'OCR_NO_UPDATE', value: '0' }, { name: 'OCR_MANUAL_REVIEW', value: 'true' }, { name: 'OCR_JOB_DEADLINE_AT', value: '0' }] };
+  const before = Date.now();
+  const built = buildKubernetesJob(input, { jobImage: 'review:test', deadlineSeconds: 120 }, { OCR_NO_UPDATE: '0', GIT_TOKEN: 'fixture', OCR_JOB_DEADLINE_AT: '0' });
   const env = built.spec.template.spec.containers[0].env;
   assert.deepEqual(env.filter(item => item.name === 'OCR_NO_UPDATE'), [{ name: 'OCR_NO_UPDATE', value: '1' }]);
   assert.equal(env.some(item => item.name === 'OCR_MANUAL_REVIEW'), false);
+  const deadlines = env.filter(item => item.name === 'OCR_JOB_DEADLINE_AT');
+  assert.equal(deadlines.length, 1);
+  assert.ok(Number(deadlines[0].value) >= before + 120000 && Number(deadlines[0].value) <= Date.now() + 120000);
 });
 
 test('webhook signature verification', () => {

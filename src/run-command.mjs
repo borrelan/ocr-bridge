@@ -1,0 +1,46 @@
+// One command in the existing review job; the runner remains its lifecycle owner.
+// Reserve time for native result flushing and the existing GitHub/Gitea publisher.
+import { spawn } from 'node:child_process';
+
+const args = process.argv.slice(2);
+const interrupt = args[0] === '--interrupt';
+if (interrupt) args.shift();
+const rawDeadline = process.env.OCR_JOB_DEADLINE_AT;
+const deadline = rawDeadline ? Number(rawDeadline) : undefined;
+if (!args.length || (deadline !== undefined && (!Number.isSafeInteger(deadline) || deadline <= 0))) {
+  console.error('[ocr-job] invalid command or job deadline');
+  process.exitCode = 2;
+} else if (deadline !== undefined && deadline - Date.now() <= 60000) {
+  console.error('[ocr-job] execution budget exhausted; publication time reserved');
+  process.exitCode = 124;
+} else {
+  const child = spawn(args[0], args.slice(1), { stdio: ['ignore', 'inherit', 'inherit'], detached: true });
+  let expired = false, requested, hardTimer;
+  const killGroup = () => {
+    if (!child.pid) return;
+    try { process.kill(-child.pid, 'SIGKILL'); }
+    catch (error) { if (error.code !== 'ESRCH') process.exitCode = 1; }
+  };
+  const stop = signal => {
+    if (requested) return;
+    requested = signal;
+    // Signal only the CLI launcher: it forwards once to the native child.
+    // Signalling both would force-exit OCR before its partial report is flushed.
+    child.kill(interrupt ? 'SIGINT' : 'SIGTERM');
+    hardTimer = setTimeout(killGroup, 15000);
+  };
+  const budgetTimer = deadline === undefined ? undefined : setTimeout(() => {
+    expired = true;
+    console.error('[ocr-job] execution budget exhausted; flushing native results');
+    stop('SIGINT');
+  }, deadline - Date.now() - 60000);
+  const onTerm = () => stop('SIGTERM'), onInt = () => stop('SIGINT');
+  process.once('SIGTERM', onTerm); process.once('SIGINT', onInt);
+  child.once('error', () => { console.error('[ocr-job] command could not start'); process.exitCode = 1; });
+  child.once('close', code => {
+    clearTimeout(budgetTimer); clearTimeout(hardTimer);
+    process.removeListener('SIGTERM', onTerm); process.removeListener('SIGINT', onInt);
+    killGroup();
+    process.exitCode ||= expired ? 124 : requested ? (requested === 'SIGINT' ? 130 : 143) : code ?? 1;
+  });
+}

@@ -27,6 +27,7 @@ RUN npm install -g --no-audit --no-fund "@alibaba-group/open-code-review@${OCR_V
 ENV OCR_NO_UPDATE=1
 
 COPY src/run-review.sh /usr/local/bin/run-review.sh
+COPY src/run-command.mjs /usr/local/bin/run-command.mjs
 COPY src/post-review.mjs /usr/local/bin/post-review.mjs
 COPY src/comment-identity.mjs /usr/local/bin/comment-identity.mjs
 RUN chmod +x /usr/local/bin/run-review.sh

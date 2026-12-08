@@ -66,7 +66,8 @@ exit 0
   fs.writeFileSync(poster, `import fs from 'node:fs';
 fs.appendFileSync(${JSON.stringify(path.join(root, 'poster.log'))},
   JSON.stringify({ argv: process.argv.slice(2), head: process.env.OCR_REVIEWED_HEAD,
-    base: process.env.OCR_BASE_SHA, previous: process.env.CHECKPOINT_SHA }) + '\\n');
+    base: process.env.OCR_BASE_SHA, previous: process.env.CHECKPOINT_SHA,
+    result: process.argv[2]?.startsWith('--') ? undefined : JSON.parse(fs.readFileSync(process.argv[2], 'utf8')) }) + '\\n');
 process.exit(Number(process.env.POSTER_EXIT || 0));
 `);
   const publish = (refs) => {
@@ -91,6 +92,7 @@ process.exit(Number(process.env.POSTER_EXIT || 0));
         ...env,
       },
       encoding: 'utf8',
+      timeout: 10000,
     });
     const read = (name) => (fs.existsSync(path.join(root, name))
       ? fs.readFileSync(path.join(root, name), 'utf8').trim().split('\n').filter(Boolean)
@@ -109,6 +111,53 @@ process.exit(Number(process.env.POSTER_EXIT || 0));
 const reset = (root) => {
   for (const name of ['ocr.log', 'ocr-config.log', 'poster.log']) fs.rmSync(path.join(root, name), { force: true });
 };
+
+test('the job deadline publishes the native partial result and never starts a fallback', t => {
+  const f = setup(); t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(f.root, 'tmp'));
+  const base = commit(f.work, 'base.txt', 'base\n', 'base');
+  const head = commit(f.work, 'src/a.rs', 'fn a() {}\n', 'change');
+  f.publish({ 'refs/heads/main': base, 'refs/pull/7/head': head });
+  write(f.root, 'bin/ocr', `#!${process.execPath}
+const fs=require('node:fs');
+if(process.argv[2]!=='review')process.exit(0);
+fs.appendFileSync(${JSON.stringify(path.join(f.root, 'ocr.log'))}, 'review\\n');
+const out=process.argv[process.argv.indexOf('--output')+1];
+process.on('SIGINT',()=>{fs.writeFileSync(out,JSON.stringify({status:'partial',comments:[{path:'src/a.rs',line:1,content:'retained native finding'}],manifest:{coverage:{failed:[{path:'src/b.rs'}]}}}));process.exit(1)});
+setInterval(()=>{},1000);
+`);
+  fs.chmodSync(path.join(f.root, 'bin/ocr'), 0o755);
+  const r = f.run({ BASE_REF: 'main', HEAD_SHA: head, OCR_JOB_DEADLINE_AT: String(Date.now() + 62000), OCR_LLM_FALLBACK_MODEL: 'backup' });
+  assert.equal(r.status, 124, r.stderr);
+  assert.equal(r.reviews.length, 1); assert.equal(r.posts.length, 1);
+  assert.equal(r.posts[0].result.status, 'partial');
+  assert.equal(r.posts[0].result.comments[0].content, 'retained native finding');
+  assert.equal(r.posts[0].result.manifest.coverage.failed.length, 1);
+});
+
+test('a failed preparation posts a finite failure instead of disappearing', t => {
+  const f = setup(); t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(f.root, 'tmp'));
+  const base = commit(f.work, 'base.txt', 'base\n', 'base');
+  f.publish({ 'refs/heads/main': base });
+  const r = f.run({ BASE_REF: 'main', HEAD_SHA: 'a'.repeat(40) });
+  assert.equal(r.status, 1); assert.equal(r.reviews.length, 0); assert.equal(r.posts.length, 1);
+  assert.equal(r.posts[0].result.status, 'failed');
+  assert.equal(r.posts[0].result.warnings[0].code, 'review_preparation_failed');
+});
+
+test('a preparation command-substitution failure publishes once from the owning shell', t => {
+  const f = setup(); t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(f.root, 'tmp'));
+  const base = commit(f.work, 'base.txt', 'base\n', 'base');
+  const head = commit(f.work, 'src/a.rs', 'fn a() {}\n', 'change');
+  f.publish({ 'refs/heads/main': base, 'refs/pull/7/head': head });
+  write(f.root, 'bin/git', '#!/usr/bin/env bash\nif [ "$1" = rev-parse ]; then exit 7; fi\nexec ' + JSON.stringify(REAL_GIT) + ' "$@"\n');
+  fs.chmodSync(path.join(f.root, 'bin/git'), 0o755);
+  const r = f.run({ BASE_REF: 'main', HEAD_SHA: head });
+  assert.equal(r.status, 1); assert.equal(r.posts.length, 1, r.stderr);
+  assert.equal(r.posts[0].result.warnings[0].code, 'review_preparation_failed');
+});
 
 test('extended reporting is explicit and native keeps the original analysis workload', (t) => {
   const { root, work, publish, run } = setup();

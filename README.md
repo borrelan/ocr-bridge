@@ -147,6 +147,14 @@ Comment on the PR:
 | `@open-code-review` | mention form |
 | `/review focus on auth` | add a one-off instruction rule |
 
+Accepted GitHub review commands receive an 👀 reaction after durable admission.
+This acknowledges queued or already-running work; it is not a completed review.
+The existing job deadline also bounds Git preparation and native OCR execution,
+reserving the final minute for graceful result flushing and publication. Expired
+or failed work publishes its retained partial/error result when the provider is
+reachable, without advancing a completion checkpoint. The outer runtime deadline
+remains the final containment boundary.
+
 GitHub gates commands on `OWNER`/`MEMBER`/`COLLABORATOR`
 (`policy.allowedAssociations`). Gitea has no `author_association`, so the
 receiver checks the collaborator permission API and accepts owner/admin/write.
