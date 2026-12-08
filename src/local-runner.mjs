@@ -299,15 +299,27 @@ export class LocalRunner {
     await this._atomic(path.join(this.realRoot, 'state/jobs', record.job.name + '.json'), text);
   }
 
-  // No shell, secret argv, persistent env file or unsanitized subprocess error.
+  // Credentials stay on stdin, never in argv, files or subprocess errors.
   async _command(args, { input, timeoutMs = 15000, signal, output, maxBuffer = META_LIMIT } = {}) {
     if (!this.lockHeld) throw fault('owner_lock_lost');
     if (signal?.aborted) throw fault('cancelled');
+    // Node's stdio "pipe" is a socket: Docker cannot reopen it as /dev/stdin.
+    // The fixed pipeline supplies a real OS pipe. "$@" preserves every argument
+    // literally; neither job data nor credentials become shell source.
+    const pipeInput = input !== undefined;
     let child;
-    try { child = this.spawn(this.docker, args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false }); }
+    try { child = this.spawn(pipeInput ? '/bin/sh' : this.docker,
+      pipeInput ? ['-c', '/bin/cat | exec "$@"', 'ocr-docker-stdin', this.docker, ...args] : args,
+      { stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: pipeInput }); }
     catch { throw fault('docker_spawn'); }
-    let failure;
-    const stop = code => { failure ||= fault(code); child.kill('SIGKILL'); };
+    let failure, closed = false;
+    const stop = code => {
+      failure ||= fault(code);
+      if (closed) return;
+      if (pipeInput && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') child.kill('SIGKILL'); }
+      } else if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    };
     const abort = () => stop('cancelled');
     signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => stop('timed_out'), Math.max(1, timeoutMs));
@@ -328,7 +340,7 @@ export class LocalRunner {
     const reads = [consume(child.stdout, 'stdout'), consume(child.stderr, 'stderr')];
     const completion = new Promise(resolve => {
       child.once('error', () => { failure ||= fault('docker_spawn'); });
-      child.once('close', (code, sig) => resolve({ code, sig }));
+      child.once('close', (code, sig) => { closed = true; resolve({ code, sig }); });
     });
     child.stdin.on('error', () => {}); // EPIPE is qualified by child exit below.
     child.stdin.end(input);

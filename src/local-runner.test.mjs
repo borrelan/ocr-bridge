@@ -6,6 +6,7 @@ import os from 'node:os';
 import { spawn, fork } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LocalRunner } from './local-runner.mjs';
+import { buildReviewJob } from './receiver.mjs';
 
 const HEAD = 'a'.repeat(40);
 const credentials = { GIT_TOKEN: 'git-test-private/123', OCR_LLM_TOKEN: 'llm-test-private/456' };
@@ -24,7 +25,7 @@ import crypto from 'node:crypto';
 const root = process.env.FAKE_DOCKER_ROOT;
 const args = process.argv.slice(2);
 const [command] = args;
-const event = (type, data = {}) => fs.appendFileSync(path.join(root, 'events'), JSON.stringify({ type, args, ...data }) + '\\n');
+const event = (type, data = {}) => fs.appendFileSync(path.join(root, 'events'), JSON.stringify({ type, args, pid: process.pid, ...data }) + '\\n');
 const files = () => fs.readdirSync(root).filter(n => n.endsWith('.container'));
 const read = file => JSON.parse(fs.readFileSync(file));
 const lookup = key => files().map(n => path.join(root, n)).find(f => { const c = read(f); return c.Id === key || c.Name === key; });
@@ -32,8 +33,11 @@ const write = (file, c) => { fs.writeFileSync(file + '.new', JSON.stringify(c));
 const fail = text => { process.stderr.write(text); process.exit(1); };
 event(command);
 if (command === 'create') {
+  const hold = args.find(value => value.startsWith('FAKE_CREATE_HOLD_MS='));
+  if (hold) await new Promise(resolve => setTimeout(resolve, Number(hold.split('=')[1])));
   const name = args[args.indexOf('--name') + 1];
   if (lookup(name)) fail('Conflict: container name in use');
+  event('create-stdin', { isFifo: fs.fstatSync(0).isFIFO() });
   const env = fs.readFileSync(0, 'utf8').trim().split('\\n').filter(Boolean);
   const labels = {};
   for (let i = 1; i < args.length; i++) {
@@ -127,6 +131,67 @@ const settled = (f, name) => until(async () => {
   const record = await f.read(name);
   return ['succeeded', 'failed', 'ambiguous'].includes(record.status) && !record.cleanupPending && record;
 }, name + ' terminal metadata');
+
+test('receiver-generated Docker jobs preserve runtime-owned update protection', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  const input = buildReviewJob({ repo: 'owner/repo', pr: 7, base: 'main', head: HEAD, manual: true,
+    cfg: { runner: 'docker', llmUrl: 'https://gateway.example.test/v1', llmModel: 'code-review',
+      concurrency: '2', maxNits: '3', incremental: 'true', language: 'English' } });
+  assert.equal((await runner.enqueue(input)).created, true);
+  assert.equal((await settled(f, input.name)).status, 'succeeded');
+  assert.equal((await f.read(input.name)).job.env.some(item => item.name === 'OCR_NO_UPDATE'), false);
+  const args = (await f.events()).find(event => event.type === 'create').args;
+  assert.equal(args.filter(value => value === 'OCR_NO_UPDATE=1').length, 1);
+});
+
+test('Docker env-file receives a real stdin pipe and shell-looking values stay literal', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  const marker = path.join(f.dir, 'must-not-execute');
+  const value = '$(touch ' + marker + ') `touch ' + marker + '`';
+  await runner.enqueue(job('ocr-real-pipe', { env: [{ name: 'OCR_INSTRUCTION', value }] }));
+  assert.equal((await settled(f, 'ocr-real-pipe')).status, 'succeeded');
+  const events = await f.events();
+  assert.equal(events.find(event => event.type === 'create-stdin').isFifo, true);
+  assert.ok(events.find(event => event.type === 'create').args.includes('OCR_INSTRUCTION=' + value));
+  await assert.rejects(fs.stat(marker), { code: 'ENOENT' });
+});
+
+test('cancelling stdin delivery terminates the owned Docker process group', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  const abort = new AbortController();
+  const command = runner._command(['create', '--name', 'ocr-cancel-create', '--env-file', '/dev/stdin',
+    '--env', 'FAKE_CREATE_HOLD_MS=10000', 'review:test'], { input: 'GIT_TOKEN=fixture\n', signal: abort.signal, timeoutMs: 5000 });
+  const rejected = assert.rejects(command, { code: 'cancelled' });
+  try {
+    const event = await until(async () => (await f.events()).find(e => e.type === 'create'));
+    abort.abort(); await rejected;
+    await until(() => { try { process.kill(event.pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } }, 'Docker process exit');
+  } finally { abort.abort(); await rejected; }
+});
+
+test('stdin cancellation still kills Docker after the wrapper leader exits', { timeout: 10000 }, async t => {
+  const f = await fixture(t); let wrapper;
+  const runner = f.make({ spawn: (file, args, opts) => {
+    const child = spawn(file, args, { ...opts, env: { ...process.env, ...opts.env, FAKE_DOCKER_ROOT: f.daemon } });
+    if (opts.detached) wrapper = child;
+    return child;
+  } });
+  await runner.init(); const abort = new AbortController();
+  const command = runner._command(['create', '--name', 'ocr-orphan-create', '--env-file', '/dev/stdin',
+    '--env', 'FAKE_CREATE_HOLD_MS=10000', 'review:test'], { input: 'GIT_TOKEN=fixture\n', signal: abort.signal, timeoutMs: 5000 });
+  const rejected = assert.rejects(command, { code: 'cancelled' });
+  try {
+    await until(async () => (await f.events()).some(e => e.type === 'create'));
+    const exited = new Promise(resolve => wrapper.once('exit', resolve));
+    wrapper.kill('SIGKILL'); await exited; abort.abort();
+    assert.equal(await Promise.race([rejected.then(() => true), delay(300).then(() => false)]), true,
+      'an exited leader must not leave Docker holding command streams open');
+  } finally {
+    abort.abort();
+    if (wrapper?.pid) { try { process.kill(-wrapper.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
+    await rejected;
+  }
+});
 
 test('enqueue acknowledges durable metadata; duplicates survive completion and restart', { timeout: 10000 }, async t => {
   const f = await fixture(t);

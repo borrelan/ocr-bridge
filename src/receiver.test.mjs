@@ -23,7 +23,7 @@ import {
   createRunner,
   lastCheckpoint,
 } from './receiver.mjs';
-import { KubernetesRunner } from './kubernetes-runner.mjs';
+import { KubernetesRunner, buildKubernetesJob } from './kubernetes-runner.mjs';
 
 process.env.OCR_ALLOWED_OWNERS = 'o,acme';
 
@@ -79,6 +79,15 @@ test('checkpoint discovery admits only owned App summaries and requires complete
   assert.deepEqual(pages, [1, 2]);
   mode = 'broken';
   assert.equal(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), null);
+});
+
+test('Kubernetes adapter owns update protection and refuses job or credential overrides', () => {
+  const input = { name: 'ocr-fixture', repo: 'owner/repo', pr: 7, head: 'a'.repeat(40),
+    env: [{ name: 'OCR_NO_UPDATE', value: '0' }, { name: 'OCR_MANUAL_REVIEW', value: 'true' }] };
+  const built = buildKubernetesJob(input, { jobImage: 'review:test' }, { OCR_NO_UPDATE: '0', GIT_TOKEN: 'fixture' });
+  const env = built.spec.template.spec.containers[0].env;
+  assert.deepEqual(env.filter(item => item.name === 'OCR_NO_UPDATE'), [{ name: 'OCR_NO_UPDATE', value: '1' }]);
+  assert.equal(env.some(item => item.name === 'OCR_MANUAL_REVIEW'), false);
 });
 
 test('webhook signature verification', () => {
@@ -183,7 +192,7 @@ test('job spec: webhook dedupe name vs manual suffix, env contract', () => {
   assert.equal(env.OCR_MAX_NITS, '3');
   assert.equal(env.OCR_INCREMENTAL, 'true');
   assert.equal(env.OCR_INCLUDE, '**/*.gd');
-  assert.equal(env.OCR_NO_UPDATE, '1');
+  assert.equal(env.OCR_NO_UPDATE, undefined, 'runtime update policy belongs to the execution adapter');
   const tokenRef = manual.env
     .find((item) => item.name === 'OCR_LLM_TOKEN');
   assert.equal(tokenRef, undefined, 'credentials resolved at execution, not stored in queue');
