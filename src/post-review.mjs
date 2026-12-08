@@ -253,12 +253,48 @@ export const previousRound = (body) => {
   return text.includes(SKIP_TEXT) ? 0 : 1;
 };
 
+// OCR 1.14.9's summary.files_reviewed is the dispatchable selection, not the
+// completed count. Only the native manifest records terminal file outcomes.
+const reviewCoverage = (data) => {
+  const manifest = data.manifest;
+  const names = ['selected', 'completed', 'reused', 'failed', 'waived', 'excluded'];
+  const counts = {}, sets = {};
+  for (const name of names) {
+    const items = manifest?.coverage?.[name];
+    const valid = manifest?.schema_version === 'ocr.run-manifest/v1'
+      && Array.isArray(items) && items.every(item => item && typeof item === 'object'
+        && typeof item.item_id === 'string' && /^[0-9a-f]{64}$/.test(item.item_id)
+        && typeof item.path === 'string' && item.path.length > 0);
+    const set = valid ? new Map(items.map(item => [item.item_id, item])) : null;
+    sets[name] = set?.size === items?.length ? set : null;
+    counts[name] = sets[name]?.size ?? 'unknown';
+  }
+  let consistent = names.every(name => sets[name] !== null);
+  const terminal = new Set();
+  if (consistent) {
+    for (const name of ['completed', 'reused', 'failed', 'waived']) {
+      for (const [id, item] of sets[name]) {
+        const selected = sets.selected.get(id);
+        if (!selected || terminal.has(id) || selected.path !== item.path
+            || selected.old_path !== item.old_path || selected.fingerprint !== item.fingerprint) consistent = false;
+        terminal.add(id);
+      }
+    }
+    if (terminal.size !== sets.selected.size
+        || [...sets.excluded.keys()].some(id => sets.selected.has(id))) consistent = false;
+  }
+  return { counts, complete: consistent && counts.selected > 0 && counts.failed === 0 && counts.waived === 0 };
+};
+
 const reportStatus = (data) => {
   const status = String(data.status || '').toLowerCase();
-  if (status === 'failed') return 'Failed';
-  if (status === 'partial' || data.manifest?.coverage?.failed?.length > 0) return 'Partial';
+  const manifest = data.manifest;
+  if (status === 'failed' || manifest?.terminal_state === 'failed' || manifest?.run_failure) return 'Failed';
+  if (status === 'partial' || manifest?.terminal_state === 'partial'
+      || (Array.isArray(manifest?.coverage?.failed) && manifest.coverage.failed.length > 0)
+      || (Array.isArray(manifest?.coverage?.waived) && manifest.coverage.waived.length > 0)) return 'Partial';
   if (status === 'skipped' || /no items were selected/i.test(String(data.message || ''))) return 'Skipped';
-  return ['complete', 'success'].includes(status) && Array.isArray(data.manifest?.coverage?.failed)
+  return ['complete', 'success'].includes(status) && manifest?.terminal_state === 'complete' && reviewCoverage(data).complete
     ? 'Complete' : 'Unknown';
 };
 
@@ -310,6 +346,7 @@ export const buildSummary = ({
 }) => {
   const summary = data.summary || {};
   const status = reportStatus(data);
+  const files = reviewCoverage(data).counts;
   const count = admitted?.length ?? total ?? 0;
   const incomplete = Array.isArray(data.manifest?.coverage?.failed) ? data.manifest.coverage.failed : [];
   const coverage = status === 'Complete' ? 'Complete for selected items'
@@ -317,10 +354,12 @@ export const buildSummary = ({
       : ['Partial', 'Failed'].includes(status) ? 'Incomplete' : 'Unknown';
   const statusLine = `Status: **${status}**${failed.length || publicationWarnings.length ? ' · Inline publication incomplete' : ''}`;
   const coverageLine = `Coverage: ${coverage}. Excluded files are not evidence of review.`;
+  const filesLine = `Files: ${files.selected} selected · ${files.completed} completed · ${files.reused} reused`
+    + ` · ${files.failed} failed · ${files.waived} waived · ${files.excluded} excluded.`;
   const lines = [MARKER, '### 🤖 OpenCodeReview', ''];
   if (style === 'extended') {
-    lines.push(...identityLines(context), '', statusLine, coverageLine, '',
-      `Reviewed ${safeInline(summary.files_reviewed ?? '?')} file(s): **${count}** finding(s).`,
+    lines.push(...identityLines(context), '', statusLine, coverageLine, filesLine, '',
+      `Reviewed ${files.completed} file(s): **${count}** finding(s).`,
       `${posted} inline + ${suppressed} already reported + ${deferred.length} summary-only + ${failed.length} unplaced = ${count} admitted.`,
       `Excluded: ${excluded} input finding(s). Duplicate input findings: ${duplicates}.`, '',
       ...behaviorLines(data, context),
@@ -330,10 +369,10 @@ export const buildSummary = ({
     if (status === 'Failed') lines.push('Review could not complete.');
     else if (status === 'Skipped') lines.push(`${SKIP_TEXT} — OCR selected no items.`);
     else if (data.message) lines.push(safeMarkdown(data.message));
-    else lines.push(`Reviewed ${safeInline(summary.files_reviewed ?? '?')} file(s): **${count}** finding(s)`
+    else lines.push(`Reviewed ${files.completed} file(s): **${count}** finding(s)`
       + ` (${posted} inline${failed.length ? `, ${failed.length} in this summary` : ''}`
       + `${deferred.length ? `, ${deferred.length} additional in this summary` : ''}).`);
-    lines.push('', statusLine, coverageLine);
+    lines.push('', statusLine, coverageLine, filesLine);
   }
   for (const severity of style === 'extended' ? ['critical', 'high', 'medium', 'low', 'unknown'] : []) {
     const n = (admitted || []).filter((finding) => severity === 'unknown'
@@ -393,7 +432,7 @@ export const buildSummary = ({
     lines.push('</details>');
   }
   if (Number.isSafeInteger(round) && round > 0) lines.push('', `<!-- ocr-round: ${round} -->`);
-  if (validSha(checkpoint?.head) && validSha(checkpoint?.base)) {
+  if (status === 'Complete' && validSha(checkpoint?.head) && validSha(checkpoint?.base)) {
     lines.push('', `${CHECKPOINT_PREFIX} ${checkpoint.head} base=${checkpoint.base} -->`);
   }
   return lines.join('\n');
@@ -603,11 +642,7 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
 // that reviewed everything it selected may: any failed item or a partial status
 // means the next push must re-review the full range.
 export const checkpointFrom = (data, env = process.env) => {
-  const coverage = data?.manifest?.coverage;
-  const failed = Array.isArray(coverage?.failed) ? coverage.failed : [];
-  const complete = Array.isArray(coverage?.failed) && failed.length === 0
-    && reportStatus(data) === 'Complete';
-  if (!complete || String(env.OCR_CHECKPOINT || 'true') === 'false') return null;
+  if (reportStatus(data) !== 'Complete' || String(env.OCR_CHECKPOINT || 'true') === 'false') return null;
   if (!validSha(env.OCR_REVIEWED_HEAD) || !validSha(env.OCR_BASE_SHA)) return null;
   return { head: env.OCR_REVIEWED_HEAD, base: env.OCR_BASE_SHA };
 };

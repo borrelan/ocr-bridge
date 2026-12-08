@@ -20,7 +20,7 @@ A leading style flag overrides the environment for that invocation. With no
 flag, historical result-file and carry-forward invocations keep working. Invalid
 styles, unknown flags and extra arguments abort before any API requests. Native
 keeps the original header, one primary message or reviewed-count line, Important/
-Nit prefixes and basic coverage, warnings, full unplaced/deferred findings and
+Nit prefixes and basic coverage with file outcome counts, warnings, full unplaced/deferred findings and
 checkpoint protections. It has no identity block, walkthrough, severity table,
 detailed accounting or evidence overview. Extended retains all enriched output,
 including Critical/High/Medium/Low GitHub prefixes. Both styles share one
@@ -32,6 +32,17 @@ The poster never calls an LLM. Native formatting needs no analysis payload.
 The parent runner owns enabling engine `--analysis` for extended mode unless
 `OCR_ANALYSIS=false`; a poster-only flag can display only analysis already
 present in the result.
+
+In OCR 1.14.9, analysis and file review run in parallel. The runner forwards
+`OCR_MAX_TOKENS_BUDGET` (review) and `OCR_ANALYSIS_MAX_TOKENS_BUDGET` (analysis)
+only when configured; both native defaults are unlimited, as is explicit `0`.
+The bridge adds no default total cap. These are separate from the finite
+`OCR_MAX_TOKENS` per-group context ceiling and the existing job deadline.
+An analysis token-budget stop does not establish that file review stopped on a
+budget. Native review cancellation, timeouts and failed items remain visible.
+Native `--analysis` rejects `--resume`; the bridge does not invent a continuation
+engine or automatically replay reviews. Full selected-PR completion still
+requires an authoritative complete manifest from the actual operator run.
 
 ## Inputs and identity
 
@@ -86,16 +97,29 @@ The extended summary includes actual/requested commit identities, range/mode,
 status, file count, a severity count table and delivery accounting. Its data comes from
 OCR JSON and actual poster outcomes, not inferred codebase validation.
 
-- **Failed:** JSON `status: failed`; public text is the finite failure notice.
-- **Partial:** JSON `status: partial` or nonempty `manifest.coverage.failed`.
+- **Failed:** JSON `status: failed`, manifest `terminal_state: failed`, or a
+  manifest `run_failure`; public text is the finite failure notice.
+- **Partial:** JSON/manifest partial status, nonempty `manifest.coverage.failed`,
+  or waived selected items that were not reviewed.
 - **Skipped:** JSON `status: skipped` or the existing “no items were selected” message.
-- **Complete:** JSON `status: complete` or `success`, with an explicitly present,
-  empty `manifest.coverage.failed` array, and no failed/partial/skipped signal.
+- **Complete:** JSON `status: complete` or `success`, manifest schema
+  `ocr.run-manifest/v1`, `terminal_state: complete`, and a nonempty selected set
+  partitioned exactly into completed/reused items, with no failed/waived items,
+  run failure, or failed/partial/skipped signal.
 - **Unknown:** missing/malformed coverage or an unrecognized success state.
 
 Complete means complete for the selected items. It does not mean every changed
 file, dependency, code path, test or build was validated. Excluded finding counts
 are not excluded-file counts; a skip does not invent an exclusion inventory.
+Both styles report separate selected, completed, reused, failed, waived and
+excluded file counts from their manifest arrays. Missing, unsupported or malformed
+arrays are reported as `unknown`. Native `summary.files_reviewed` is the
+dispatchable selected count, even on failure; it is never used as the completed
+count. For example, 948 selected with 9 completed and 939 failed means 9 reviewed,
+not 948. Reused coverage is identified separately from work completed in this run.
+Completion admission validates item IDs, matching selected/terminal identities,
+disjoint terminal partitions, exhaustive selection coverage and excluded-set
+separation. An empty failed array alone cannot advance a checkpoint.
 Coverage failures and producer warnings are shown separately. Diagnostic lists
 show ten entries plus the remaining count. Full finding fallback evidence is
 not truncated.
@@ -239,6 +263,11 @@ regressions cover qualified analysis, mismatched range withholding, partial
 analysis with complete core coverage, truncation/control markers, discovery 503,
 accepted-but-500/disconnected publication, 400/422 splitting, partial confirmed
 delivery and preservation of an owned prior checkpoint.
+Large-review regressions cover 948 selected with zero or nine completed,
+unknown legacy coverage, reused items, missing/duplicate/overlapping or mismatched
+terminal items, excluded-set overlap, waived items and contradictory run failure.
+Shell regressions prove absent/zero/explicit budget mapping in both styles,
+independent context ceilings and an unchanged full input range.
 All publication regressions stay in the existing cohesive poster test module
 and reuse its loopback API harness rather than introducing a second framework.
 Style regressions prove native defaults, exactly one primary reviewed/skip/failure

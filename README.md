@@ -183,6 +183,8 @@ pod's environment.
 | `policy.taskTimeout` | `OCR_TASK_TIMEOUT` | CLI (15, scaled by effort) | `--timeout`, minutes per subtask |
 | `policy.maxTokens` | `OCR_MAX_TOKENS` | CLI (200k) | `--max-tokens`, prompt ceiling per subtask; keep it below the model's context |
 | `policy.maxTokensBudget` | `OCR_MAX_TOKENS_BUDGET` | — (unlimited) | `--max-tokens-budget`, total tokens per review; a runaway guard |
+| — | `OCR_ANALYSIS` | `false` (native), `true` (extended) | include the native peer behavior/impact analysis |
+| — | `OCR_ANALYSIS_MAX_TOKENS_BUDGET` | — (unlimited) | `--analysis-max-tokens-budget`, total tokens for analysis only |
 | `policy.maxTools` | `OCR_MAX_TOOLS` | CLI | `--max-tools`, tool-call rounds per subtask |
 | `policy.checkpoint` | `OCR_CHECKPOINT` | `true` | review `<checkpoint>..<head>` on later pushes ([below](#cross-push-checkpoints)) |
 | `policy.resolveOutdated` | `OCR_RESOLVE_OUTDATED` | `report` | `false` \| `report` \| `true`; GitHub only |
@@ -201,6 +203,15 @@ keeps the CLI default. Per-repository rules, `include` and `exclude` belong in
 `.opencodereview/rule.json` on the base branch; the Job merges them with the
 values above.
 
+The review and analysis total budgets are independent and opt-in; an explicit
+`0` also means unlimited. Neither changes `OCR_MAX_TOKENS`, the finite per-group
+context ceiling, or the job deadline. Extended presentation does not impose a
+total token cap or select fewer files. OCR 1.14.9 runs file review and analysis
+in parallel; a partial walkthrough is separate from file-review coverage.
+Its native `--analysis` mode cannot be combined with `--resume`, so removing a
+token cap does not guarantee that a large PR finishes within the job deadline.
+The bridge does not automatically resume or replay incomplete reviews.
+
 The PR title and description reach the model through `--background`, OCR's
 channel for requirement context. The receiver joins them (title first) and
 trims the result at a line or word boundary to the recommended 2000
@@ -211,9 +222,12 @@ characters; the Job clamps it again.
 Without a checkpoint, every push re-reviews the whole `merge-base..head` range,
 so a PR that takes five pushes pays for five full reviews.
 
-1. When a run reviewed everything it selected (`manifest.coverage.failed` is
-   empty and the status is not `partial` or `failed`), the poster appends
+1. When a complete native manifest proves every selected item completed or was
+   reused, with no failed or waived items and no run failure, the poster appends
    `<!-- ocr-checkpoint: <head> base=<base sha> -->` to the sticky summary.
+   Reports count selected, completed, reused, failed, waived and excluded files
+   separately. Missing coverage is unknown; `summary.files_reviewed` is not
+   completion evidence.
 2. On the next `pull_request` event the receiver reads that marker and passes
    `CHECKPOINT_SHA` / `CHECKPOINT_BASE_SHA` to the Job. A manual `/review`
    never gets a checkpoint.

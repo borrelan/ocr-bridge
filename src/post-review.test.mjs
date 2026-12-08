@@ -37,6 +37,16 @@ const toInlineComments = (findings, options = {}) => formatInlineComments(findin
 const buildSummary = (options) => formatSummary({ style: 'extended', ...options });
 const carryForwardSummary = (body, options) => formatCarryForward(body, { style: 'extended', ...options });
 
+// Native v1 manifests partition selected identities into terminal outcomes.
+const coverageItems = (count, offset = 0) => Array.from({ length: count }, (_, i) => ({
+  item_id: (i + offset + 1).toString(16).padStart(64, '0'), path: `src/file-${i + offset}.py`,
+}));
+const nativeManifest = (coverage = {}, terminal_state = 'complete') => {
+  const selected = coverageItems(1);
+  return { schema_version: 'ocr.run-manifest/v1', terminal_state,
+    coverage: { selected, completed: selected, reused: [], failed: [], waived: [], excluded: [], ...coverage } };
+};
+
 test('severity mapping', () => {
   assert.equal(severityPrefix('critical'), 'Critical — ');
   assert.equal(severityPrefix('high'), 'High — ');
@@ -317,7 +327,7 @@ test('routing: severity threshold and categories move findings to the summary', 
 
 test('checkpoint gating: only a fully covered run may advance it', () => {
   const env = { OCR_REVIEWED_HEAD: 'abc1234', OCR_BASE_SHA: 'def5678' };
-  const complete = { status: 'complete', manifest: { coverage: { failed: [] } } };
+  const complete = { status: 'complete', manifest: nativeManifest() };
   assert.deepEqual(checkpointFrom(complete, env), { head: 'abc1234', base: 'def5678' });
   assert.equal(checkpointFrom(complete, { ...env, OCR_CHECKPOINT: 'false' }), null);
   assert.equal(checkpointFrom(complete, { OCR_REVIEWED_HEAD: 'abc1234' }), null);
@@ -411,7 +421,7 @@ test('resolve_outdated: only the bot\'s own uncovered outdated threads', async (
 
 test('summary embeds the cross-push checkpoint only when given', () => {
   const base = {
-    data: { status: 'complete', llm: { model: 'm' }, summary: {}, comments: [] },
+    data: { status: 'complete', llm: { model: 'm' }, summary: {}, comments: [], manifest: nativeManifest() },
     posted: 0,
     total: 0,
     failed: [],
@@ -496,7 +506,8 @@ test('an Important finding that quotes no code is demoted to a nit', () => {
 
 test('carry-forward moves the checkpoint, keeps the review and replaces an earlier note', () => {
   const original = buildSummary({
-    data: { status: 'complete', llm: { model: 'm' }, summary: { files_reviewed: 2 } },
+    data: { status: 'complete', llm: { model: 'm' }, summary: { files_reviewed: 2 },
+      manifest: nativeManifest({ selected: coverageItems(2), completed: coverageItems(2) }) },
     posted: 1,
     total: 1,
     failed: [],
@@ -573,7 +584,7 @@ const findingsResult = (dir) => {
     status: 'complete',
     llm: { model: 'm' },
     summary: { files_reviewed: 1 },
-    manifest: { coverage: { failed: [] } },
+    manifest: nativeManifest(),
     comments: [
       { path: 'src/a.py', start_line: 3, end_line: 3, severity: 'high', content: '`f(None)` raises TypeError' },
       { path: 'src/a.py', start_line: 9, end_line: 9, severity: 'low', content: 'rename tmp' },
@@ -659,7 +670,7 @@ test('demoting unquoted Important findings is opt-in', async () => {
     status: 'complete',
     llm: { model: 'm' },
     summary: { files_reviewed: 1 },
-    manifest: { coverage: { failed: [] } },
+    manifest: nativeManifest(),
     comments: [
       { path: 'docs/a.md', start_line: 2, end_line: 2, severity: 'high', content: 'The install step is wrong' },
     ],
@@ -723,7 +734,7 @@ const finding = (extra = {}) => ({
 });
 const reportData = (comments = [finding()], extra = {}) => ({
   status: 'complete', summary: { files_reviewed: 1 }, comments,
-  manifest: { coverage: { failed: [] } }, ...extra,
+  manifest: nativeManifest(), ...extra,
 });
 const renderReport = (data, extra = {}) => buildSummary({
   data, admitted: data.comments || [], posted: 0, total: data.comments?.length || 0,
@@ -763,6 +774,70 @@ test('report status distinguishes partial, skipped, failed and unknown coverage'
     assert.match(text, /model analysis; execution not demonstrated/);
     assert.match(text, /Behavior walkthrough: not provided/);
     assert.doesNotMatch(text, /private stack trace/);
+  }
+});
+
+test('large PR reports distinguish selection from completed review in both styles', () => {
+  const selected = coverageItems(948);
+  for (const completed of [0, 9]) {
+    const data = reportData([], { status: completed ? 'partial' : 'failed',
+      summary: { files_reviewed: 948 },
+      manifest: nativeManifest({ selected, completed: selected.slice(0, completed),
+        failed: selected.slice(completed).map(item => ({ ...item, classification: 'cancelled' })),
+        excluded: coverageItems(354, 948),
+      }, completed ? 'partial' : 'failed'),
+    });
+    for (const style of ['native', 'extended']) {
+      const text = formatSummary({ data, style, checkpoint: { head: 'a'.repeat(40), base: 'b'.repeat(40) } });
+      assert.match(text, new RegExp(`Files: 948 selected · ${completed} completed · 0 reused · ${948 - completed} failed · 0 waived · 354 excluded`));
+      assert.match(text, /Coverage: Incomplete/);
+      assert.doesNotMatch(text, /Reviewed 948 file|ocr-checkpoint:/);
+      if (style === 'extended') assert.match(text, new RegExp(`Reviewed ${completed} file`));
+      assert.equal(checkpointFrom(data, { OCR_REVIEWED_HEAD: 'a'.repeat(40), OCR_BASE_SHA: 'b'.repeat(40) }), null);
+    }
+  }
+});
+
+test('legacy summary file counts do not invent missing coverage', () => {
+  for (const manifest of [undefined, { coverage: { failed: [] } },
+    nativeManifest({ completed: undefined, excluded: undefined })]) {
+    const data = reportData([], { summary: { files_reviewed: 948 }, manifest });
+    for (const style of ['native', 'extended']) {
+      const text = formatSummary({ data, style });
+      assert.match(text, /Status: \*\*Unknown\*\*/);
+      assert.match(text, /unknown completed/);
+      assert.match(text, /unknown excluded/);
+      assert.doesNotMatch(text, /Reviewed 948 file/);
+    }
+  }
+});
+
+test('completion requires a consistent manifest partition, not just an empty failed list', () => {
+  const selected = coverageItems(2);
+  const env = { OCR_REVIEWED_HEAD: 'a'.repeat(40), OCR_BASE_SHA: 'b'.repeat(40) };
+  const valid = nativeManifest({ selected, completed: [selected[0]], reused: [selected[1]] });
+  assert.deepEqual(checkpointFrom(reportData([], { manifest: valid }), env), {
+    head: env.OCR_REVIEWED_HEAD, base: env.OCR_BASE_SHA,
+  });
+  for (const manifest of [
+    { coverage: { failed: [] } },
+    { ...valid, schema_version: 'unknown' },
+    { ...valid, terminal_state: 'failed' },
+    { ...valid, run_failure: { classification: 'cancelled' } },
+    nativeManifest({ selected, completed: [selected[0]] }),
+    nativeManifest({ selected, completed: [selected[0], selected[0]] }),
+    nativeManifest({ selected, completed: selected, reused: [selected[1]] }),
+    nativeManifest({ selected, completed: [selected[0], { ...selected[1], path: 'wrong.py' }] }),
+    nativeManifest({ selected, completed: selected, excluded: [selected[0]] }),
+    nativeManifest({ selected, completed: [selected[0]], waived: [selected[1]] }),
+    nativeManifest({ selected, completed: selected, failed: { length: 0 } }),
+  ]) {
+    const data = reportData([], { manifest });
+    assert.equal(checkpointFrom(data, env), null, JSON.stringify(manifest));
+    for (const style of ['native', 'extended']) {
+      const text = formatSummary({ data, style, checkpoint: { head: env.OCR_REVIEWED_HEAD, base: env.OCR_BASE_SHA } });
+      assert.doesNotMatch(text, /Status: \*\*Complete\*\*|ocr-checkpoint:/);
+    }
   }
 });
 

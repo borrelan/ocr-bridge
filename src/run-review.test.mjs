@@ -174,9 +174,11 @@ test('extended reporting is explicit and native keeps the original analysis work
   reset(root);
   result = run(env, ['--extended']);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.reviews[0], /--analysis --analysis-max-tokens-budget 100000/);
+  assert.match(result.reviews[0], /--analysis(?: |$)/);
+  assert.doesNotMatch(result.reviews[0], /--(?:analysis-)?max-tokens-budget/);
   reset(root);
   result = run({ ...env, OCR_REPORT_STYLE: 'extended', OCR_ANALYSIS: 'false',
+    OCR_ANALYSIS_MAX_TOKENS_BUDGET: '100000',
     OCR_LLM_EXTRA_HEADERS: 'x-example-session={ocr_session_key}' });
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.reviews[0], /--analysis/);
@@ -186,6 +188,36 @@ test('extended reporting is explicit and native keeps the original analysis work
   assert.equal(result.status, 2);
   assert.deepEqual(result.reviews, []);
   assert.deepEqual(result.posts, []);
+});
+
+test('large review budgets are opt-in and independent of the per-group context ceiling', (t) => {
+  const { root, work, publish, run } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'tmp'));
+  const base = commit(work, 'base.txt', 'base\n', 'base');
+  const head = commit(work, 'src/a.rs', 'fn a() {}\n', 'change');
+  publish({ 'refs/heads/main': base, 'refs/pull/7/head': head });
+  for (const style of ['native', 'extended']) {
+    for (const [review, analysis] of [[undefined, undefined], ['0', '0'],
+      ['500000', '250000'], ['123', undefined], [undefined, '456']]) {
+      reset(root);
+      const r = run({ BASE_REF: 'main', HEAD_SHA: head, OCR_REPORT_STYLE: style,
+        OCR_ANALYSIS: 'true', OCR_MAX_TOKENS: '64000',
+        ...(review === undefined ? {} : { OCR_MAX_TOKENS_BUDGET: review }),
+        ...(analysis === undefined ? {} : { OCR_ANALYSIS_MAX_TOKENS_BUDGET: analysis }),
+      });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.reviews.length, 1);
+      assert.match(r.reviews[0], /--from origin\/main --to origin\/pr-7 /);
+      assert.match(r.reviews[0], /--analysis(?: |$)/);
+      assert.match(r.reviews[0], /--max-tokens 64000(?: |$)/);
+      assert.doesNotMatch(r.reviews[0], /--resume|--exclude/);
+      if (review === undefined) assert.doesNotMatch(r.reviews[0], /--max-tokens-budget/);
+      else assert.match(r.reviews[0], new RegExp(`--max-tokens-budget ${review}(?: |$)`));
+      if (analysis === undefined) assert.doesNotMatch(r.reviews[0], /--analysis-max-tokens-budget/);
+      else assert.match(r.reviews[0], new RegExp(`--analysis-max-tokens-budget ${analysis}(?: |$)`));
+    }
+  }
 });
 
 test('a rebase onto a newer base with the same patch carries the review forward', () => {
