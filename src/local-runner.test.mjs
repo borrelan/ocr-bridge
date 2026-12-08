@@ -9,6 +9,9 @@ import { LocalRunner } from './local-runner.mjs';
 import { buildReviewJob } from './receiver.mjs';
 
 const HEAD = 'a'.repeat(40);
+// The fixture runs as the invoking CI user, without privileges to chown to a
+// different UID. Root-only permission probes explicitly select another worker.
+const workerIdentity = { uid: process.getuid() || 967, gid: process.getgid() || 967 };
 const credentials = { GIT_TOKEN: 'git-test-private/123', OCR_LLM_TOKEN: 'llm-test-private/456' };
 const job = (name, extra = {}) => ({
   name, repo: 'owner/repo', pr: 7, head: HEAD,
@@ -100,7 +103,7 @@ async function fixture(t, options = {}) {
   await fs.writeFile(docker, fakeDocker, { mode: 0o700 });
   const runners = [], children = [];
   const make = (overrides = {}) => {
-    const runner = new LocalRunner({ root, image: 'review:test', docker, requireNfs: false,
+    const runner = new LocalRunner({ root, image: 'review:test', docker, requireNfs: false, ...workerIdentity,
       resolveEnv: async () => ({ ...credentials }),
       spawn: (file, args, opts) => spawn(file, args, { ...opts, env: { ...process.env, ...opts.env, FAKE_DOCKER_ROOT: daemon } }),
       ...options, ...overrides });
@@ -243,7 +246,7 @@ test('private stdin credentials, multiline public env, hardened mounts and redac
   const events = await f.events();
   const args = events.find(e => e.type === 'create').args;
   for (const value of ['--read-only', '--log-driver=none', '--network=host', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-    '--pids-limit=256', '--memory=4g', '--cpus=2', '--user=1000:1000']) assert.ok(args.includes(value), value);
+    '--pids-limit=256', '--memory=4g', '--cpus=2', `--user=${workerIdentity.uid}:${workerIdentity.gid}`]) assert.ok(args.includes(value), value);
   assert.equal(args[args.indexOf('--env-file') + 1], '/dev/stdin');
   assert.ok(args.includes('OCR_WORKDIR=/workspace/repo'));
   assert.ok(args.includes('HOME=/tmp/ocr-home'));
@@ -421,7 +424,7 @@ test('controller SIGKILL releases native lock and restart recovers without a new
   const moduleUrl = new URL('./local-runner.mjs', import.meta.url).href;
   await fs.writeFile(childFile, `import {LocalRunner} from ${JSON.stringify(moduleUrl)};
 const runner = new LocalRunner({root:process.env.FAKE_ROOT,image:'review:test',docker:process.env.FAKE_DOCKER,
-requireNfs:false,resolveEnv:async()=>(${JSON.stringify(credentials)})});
+requireNfs:false,...${JSON.stringify(workerIdentity)},resolveEnv:async()=>(${JSON.stringify(credentials)})});
 await runner.init(); await runner.enqueue(JSON.parse(process.env.FAKE_JOB));
 await runner.enqueue(${JSON.stringify(job('ocr-after-crash', { pr: 8 }))});
 process.send('queued');

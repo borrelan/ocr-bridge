@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node src/receiver.mjs",
     "start:local": "node --env-file=.env.local src/receiver.mjs",
+    "check": "node scripts/check-syntax.mjs",
     "test": "node --test src/*.test.mjs",
     "app:setup": "node --env-file=.env.local scripts/github-app-setup.mjs",
     "check:publication": "python3 scripts/check-publication.py"

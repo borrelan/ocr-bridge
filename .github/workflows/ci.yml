@@ -12,6 +12,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: JavaScript, shell and Python syntax
+        run: npm run check
       - name: Unit tests
         run: npm test
 
