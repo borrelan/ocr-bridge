@@ -11,7 +11,10 @@ runs in the worker image for either backend; its model protocol is unchanged.
 Use an existing Linux Docker host with cgroup resource controls, Node 24 and an
 NFSv4 mount with remote locks enabled. Clone the source onto NFS. Copy
 `.env.example` to `.env.local`, restrict it to mode `0600`, and replace the generic
-values. Set `OCR_RUNNER=docker` explicitly. Exported environment values override
+values. This ignored file is the canonical owner of all operator settings,
+including the App ID, webhook secret, bot login and referenced credential paths.
+It uses Node dotenv syntax: never `source`, `eval` or execute it as a shell file.
+Set `OCR_RUNNER=docker` explicitly. Exported environment values override
 Node's `.env.local` values. `npm start` preserves the original environment-only
 startup; `npm run start:local` loads `.env.local` (Node 20.6 or newer).
 
@@ -70,13 +73,33 @@ internal. A connector does not need to run on every worker host.
 
 Set `GITREVIEW_PUBLIC_URL` and run `npm run app:setup`. The operator visits the
 helper's loopback URL, confirms the manifest at GitHub, and installs the App on
-selected repositories. The helper stores the one-time conversion, private key
-and App configuration in a protected configuration directory outside Git.
-Configure the returned paths in `.env.local`. `OCR_ALLOWED_OWNERS` or
+selected repositories. Registration atomically updates `GITHUB_APP_ID`,
+`GITHUB_WEBHOOK_SECRET`, `OCR_BOT_LOGIN` and `GITHUB_APP_PRIVATE_KEY_PATH` in the
+repository's `.env.local` at mode `0600`, preserving runtime and allowlist values.
+The helper writes `private-key.pem` beside the configured key path (or in
+`GITREVIEW_SECRET_DIR` when set in `.env.local`) and retains the protected
+one-time `conversion.json` response there only for recovery. Both credential
+files use mode `0600`; neither is a second settings owner. No new `app.json` or
+`installation.json` is written. Existing credentials block re-registration.
+Changes to `.env.local` detected immediately before atomic replacement abort
+the update. This snapshot check is not a compare-and-swap guarantee against
+uncooperative editors. Preserve recovery files after an uncertain conversion
+rather than replaying it. Empty or nonexistent
+legacy `GITHUB_APP_CONFIG_PATH` and `GITHUB_APP_SECRETS_PATH` selectors are retired
+on success; a selector referencing an existing file blocks conversion.
+
+For manual App registration, put `GITHUB_APP_ID`, `GITHUB_WEBHOOK_SECRET`,
+`OCR_BOT_LOGIN` (the App slug followed by `[bot]`) and
+`GITHUB_APP_PRIVATE_KEY_PATH` in the same `.env.local`. Store the PEM at that
+referenced path with mode `0600`. Use single-quoted credential values without
+embedded apostrophes, NULs or newlines; dollar expressions, backticks, hashes and
+backslashes remain literal data. Never shell-source this file. The receiver's
+legacy JSON compatibility remains available for existing deployments, but new
+local registration uses `.env.local` directly. `OCR_ALLOWED_OWNERS` or
 `OCR_ALLOWED_REPOSITORIES` must admit the intended installations before startup.
 
 Keep inference credentials in the protected file named by `OCR_LLM_TOKEN_PATH`.
-Never put credential values in this repository. Provider-specific non-secret
+Never commit credential values or credential files. Provider-specific non-secret
 headers can be set with `OCR_LLM_EXTRA_HEADERS` using the native CLI’s
 `key=value` format; unset means the bridge adds no custom header. `.env.local`, `.local/`, runtime
 artifacts, result corpora and install profiles are ignored. `.env.example` and
@@ -93,7 +116,7 @@ credentials are operator-owned steps; source tests do not establish a live revie
 ## Host preparation and recovery
 
 `scripts/prepare-host.sh --plan` validates an existing native Docker bundle and
-Node executable specified by environment. `--apply` copies that Node executable
+Node executable specified in `.env.local`. `--apply` copies that Node executable
 into the configured install prefix, installs the supplied service templates and
 activates the existing Docker runtime. It leaves the receiver disabled. It does
 not install packages or build images, and refuses unrelated existing daemon

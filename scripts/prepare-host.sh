@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare existing native runtimes; never download, build images or start the
-# receiver. .env.local (trusted Bash/systemd assignments) is the retained host
+# receiver. .env.local (declarative environment assignments) is the retained host
 # configuration. Exported installer values must agree with that file. Direct
 # shell/Node process overrides are separate from this installer contract.
 # Different existing host configuration is refused, never adopted.
@@ -20,11 +20,40 @@ for key in "${keys[@]}"; do
   unset "$key"
 done
 [[ -f $SOURCE_ROOT/.env.local ]] || die 'canonical .env.local is required'
-# shellcheck disable=SC1091
-source "$SOURCE_ROOT/.env.local"
-for key in "${keys[@]}"; do
-  if [[ -v $key ]]; then canonical[$key]=${!key}; fi
-done
+command -v python3 >/dev/null || die 'missing native tool: python3'
+# Read only bootstrap fields as data. The same file contains App secrets;
+# sourcing it would execute shell substitutions in otherwise literal values.
+bootstrap=$(python3 - "$SOURCE_ROOT/.env.local" <<'PY'
+import pathlib, re, sys
+keys = {'OCR_DOCKER_BUNDLE', 'OCR_NODE_BINARY', 'OCR_INSTALL_PREFIX', 'OCR_DATA_ROOT', 'OCR_RUNNER'}
+values = {}
+for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    match = re.match(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$', line)
+    if not match or match[1] not in keys:
+        continue
+    key, value = match[1], match[2].strip()
+    if key in values:
+        sys.exit('prepare-host: duplicate bootstrap setting')
+    if value.startswith(("'", '"')):
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end < 0 or value[end + 1:].strip():
+            sys.exit('prepare-host: invalid bootstrap setting')
+        value = value[1:end]
+    # Inline comments differ between Node and systemd: admit only their
+    # strict common literal grammar rather than normalizing a different value.
+    if not re.fullmatch(r'[A-Za-z0-9_./-]*', value):
+        sys.exit('prepare-host: invalid bootstrap setting')
+    values[key] = value
+for key, value in values.items():
+    print(f'{key}={value}')
+PY
+) || exit 1
+while IFS='=' read -r key value; do
+  [[ -n $key ]] || continue
+  canonical[$key]=$value
+  printf -v "$key" '%s' "$value"
+done <<< "$bootstrap"
 for key in "${!inherited[@]}"; do
   [[ -v canonical[$key] && ${inherited[$key]} == "${canonical[$key]}" ]] || die "conflicting inherited $key; set it in .env.local or unset the override"
 done
