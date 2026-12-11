@@ -55,6 +55,14 @@ disables that additional model work. Ownership, duplicate protection, delivery
 accounting and checkpoint safety remain common to both styles. The bridge flag
 is not a new flag added to the upstream OCR binary.
 
+Set `OCR_ANALYSIS_MAX_TOKENS_BUDGET=0` for unlimited total walkthrough tokens.
+Leave `OCR_MAX_TOKENS_BUDGET` unset for no total file-review token cap. These are
+separate from model context/output limits and `OCR_JOB_DEADLINE_SECONDS`; an
+unlimited token budget does not remove the job's wall-clock deadline. Activate
+the qualified worker image and restart the receiver after changing `.env.local`.
+Already-admitted jobs retain their captured settings; changing the file does not
+retroactively rewrite queued work or an already-published review.
+
 ## GitHub App and publication
 
 To make the HTTP origin reachable before App registration, set
