@@ -25,6 +25,8 @@ import {
   demoteUnquoted,
   carryForwardSummary as formatCarryForward,
   MARKER,
+  githubTokenSource,
+  main as publishMain,
 } from './post-review.mjs';
 import { parseCheckpoint } from './receiver.mjs';
 
@@ -536,6 +538,7 @@ test('carry-forward moves the checkpoint, keeps the review and replaces an earli
 const mockGithub = async (stickyBody, {
   issuePages, reviewPages, failInline = false, discoveryStatus = 200, inlineResponses = [],
   authenticatedLogin = 'alice', userStatus = 200,
+  requiredToken, launchToken, credentialResponse, onRequest, summaryResponse,
 } = {}) => {
   const received = [];
   let reviewAttempt = 0;
@@ -544,10 +547,22 @@ const mockGithub = async (stickyBody, {
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
       received.push({ method: req.method, url: req.url, body });
+      onRequest?.(req);
       const json = (code, payload) => {
         res.writeHead(code, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(payload));
       };
+      if (req.url === '/credentials' && requiredToken) {
+        if (req.headers.authorization !== `Bearer ${launchToken}` || JSON.parse(body).job !== 'ocr-long-review') {
+          return json(401, {});
+        }
+        const value = credentialResponse?.() || { status: 200, body: { token: requiredToken } };
+        return json(value.status, value.body);
+      }
+      if (requiredToken && req.url !== '/report' && req.headers.authorization !== `Bearer ${requiredToken}`) {
+        return json(401, {});
+      }
+      if (req.url === '/report') return json(200, {});
       const page = Number(new URL(req.url, 'http://localhost').searchParams.get('page') || 1);
       if (req.method === 'GET' && req.url === '/user') return json(userStatus,
         userStatus === 200 ? { login: authenticatedLogin } : { message: 'private provider exception' });
@@ -569,7 +584,7 @@ const mockGithub = async (stickyBody, {
         return json(failInline ? 422 : 200, failInline ? { message: 'private provider exception' } : { id: 2 });
       }
       if (req.method === 'PATCH' && req.url.includes('/issues/comments/9')) return json(200, { id: 9 });
-      if (req.method === 'POST' && req.url.includes('/issues/1/comments')) return json(200, { id: 3 });
+      if (req.method === 'POST' && req.url.includes('/issues/1/comments')) return json(200, summaryResponse || { id: 3 });
       if (req.url.includes('/graphql')) return json(200, { data: {} });
       return json(404, { message: 'not found' });
     });
@@ -617,6 +632,100 @@ const postWith = async (url, result, extra = {}) => run(process.execPath, ['post
     OCR_REPORT_STYLE: 'extended',
     ...extra,
   },
+});
+
+test('a long review publishes once with refreshed credentials instead of its expired launch token', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-long-review-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const api = await mockGithub('', { requiredToken: 'fresh-token', launchToken: 'expired-token' });
+  t.after(() => { api.server.closeAllConnections(); api.server.close(); });
+  await assert.rejects(postWith(api.url, [findingsResult(dir)], { GIT_TOKEN: 'expired-token', OCR_JOB_NAME: '' }),
+    error => error.code === 1 && /publication failed/.test(error.stderr));
+  assert.equal(api.received.filter(r => r.method === 'POST').length, 0, 'expired launch credentials cannot publish');
+  await postWith(api.url, [findingsResult(dir)], { OCR_RECEIVER_URL: api.url,
+    OCR_JOB_NAME: 'ocr-long-review', GIT_TOKEN: 'expired-token' });
+  assert.equal(api.received.filter(r => r.url === '/credentials').length, 1);
+  assert.equal(api.received.filter(r => r.method === 'POST' && r.url.includes('/pulls/1/reviews')).length, 1);
+  assert.equal(api.received.filter(r => r.method === 'POST' && r.url.includes('/issues/1/comments')).length, 1);
+});
+
+test('credential renewal remains job-bound and refreshes during extended publication', async t => {
+  let clock = 100000, mode = 'ok';
+  t.mock.method(Date, 'now', () => clock);
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      requests.push({ auth: req.headers.authorization, body: JSON.parse(body) });
+      res.writeHead(mode === 'denied' ? 401 : 200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(mode === 'bad' ? { token: 'bad\nheader' } : { token: 'fresh-' + requests.length }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const source = githubTokenSource({ OCR_RECEIVER_URL: `http://127.0.0.1:${server.address().port}`,
+    OCR_JOB_NAME: 'ocr-long-review', GIT_TOKEN: 'launch-token' });
+  assert.equal(await source(), 'fresh-1');
+  clock += 44 * 60 * 1000;
+  assert.equal(await source(), 'fresh-1');
+  assert.equal(requests.length, 1);
+  clock += 2 * 60 * 1000;
+  assert.equal(await source(), 'fresh-2');
+  assert.deepEqual(requests, Array.from({ length: 2 }, () => ({ auth: 'Bearer launch-token', body: { job: 'ocr-long-review' } })));
+  clock += 46 * 60 * 1000; mode = 'denied';
+  await assert.rejects(source(), /credential refresh failed/);
+  const deniedCount = requests.length;
+  mode = 'bad';
+  await assert.rejects(source(), /credential refresh failed/);
+  assert.equal(requests.length, deniedCount, 'a failed invocation never refreshes or falls back again');
+  const invalid = githubTokenSource({ OCR_RECEIVER_URL: `http://127.0.0.1:${server.address().port}`,
+    OCR_JOB_NAME: 'ocr-long-review', GIT_TOKEN: 'launch-token' });
+  await assert.rejects(invalid(), /credential response was invalid/);
+  const invalidCount = requests.length;
+  await assert.rejects(invalid(), /credential response was invalid/);
+  assert.equal(requests.length, invalidCount);
+  assert.equal(githubTokenSource({ GIT_TOKEN: 'legacy' }), 'legacy');
+});
+
+test('late renewal failure aborts inline and optional thread phases without further requests or success reports', async t => {
+  let clock = 100000;
+  t.mock.method(Date, 'now', () => clock);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-renewal-stop-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const phase of ['inline', 'threads']) {
+    let renewals = 0;
+    clock = 100000;
+    const api = await mockGithub('', { requiredToken: 'fresh-token', launchToken: 'expired-token',
+      credentialResponse: () => ++renewals === 1
+        ? { status: 200, body: { token: 'fresh-token' } } : { status: 401, body: {} },
+      summaryResponse: { id: 3, user: { login: 'bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 77 } },
+      onRequest: req => {
+        if ((phase === 'inline' && req.url.includes('/pulls/1/comments'))
+          || (phase === 'threads' && req.method === 'POST' && req.url.includes('/issues/1/comments'))) clock += 46 * 60 * 1000;
+      } });
+    const env = { GITHUB_API_URL: api.url, GITHUB_GRAPHQL_URL: api.url + '/graphql', GIT_PROVIDER: 'github',
+      GIT_TOKEN: 'expired-token', OCR_RECEIVER_URL: api.url, OCR_JOB_NAME: 'ocr-long-review',
+      OCR_GITHUB_APP_ID: '77', OCR_BOT_LOGIN: '', REPO: 'o/r', PR_NUMBER: '1', HEAD_SHA: 'a'.repeat(40),
+      OCR_REVIEWED_HEAD: 'a'.repeat(40), OCR_BASE_SHA: 'b'.repeat(40), OCR_INCREMENTAL: 'true',
+      OCR_REPORT_STYLE: 'extended', OCR_RESOLVE_OUTDATED: 'true' };
+    const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+    const argv = process.argv;
+    try {
+      Object.assign(process.env, env); process.argv = ['node', 'post-review.mjs', findingsResult(dir)];
+      await assert.rejects(publishMain(), { code: 'credential_refresh_failed' });
+      assert.equal(renewals, 2);
+      assert.equal(api.received.at(-1).url, '/credentials');
+      assert.equal(api.received.some(req => req.url === '/report'), false);
+      if (phase === 'inline') assert.equal(api.received.some(req => req.method === 'POST' && req.url.includes('/reviews')), false);
+    } finally {
+      process.argv = argv;
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      }
+      api.server.closeAllConnections(); api.server.close();
+    }
+  }
 });
 
 test('nits once: the first review posts nits inline, later reviews keep them in the summary', async () => {

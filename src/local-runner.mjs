@@ -14,15 +14,16 @@ const LOG_LIMIT = 8 * 1024 * 1024;
 const META_LIMIT = 128 * 1024;
 const SECRET = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIALS?|API_KEY|ACCESS_KEY)(?:$|_)/i;
 const FIXED = { HOME: '/tmp/ocr-home', OCR_HOME: '/tmp/ocr-home', OCR_TMPDIR: '/tmp',
-  TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '' };
+  TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '', OCR_JOB_NAME: '' };
 const plain = v => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
+const validJobName = name => typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(name);
 const validRef = v => typeof v === 'string' && v.length > 0 && v.length <= 1024
   && !/^[/-]|[/.]$|\.\.|@\{|\/\/|[\x00-\x20\x7f~^:?*\[\\]/.test(v)
   && !v.split('/').some(p => p.startsWith('.') || p.endsWith('.lock')) && v !== '@';
 const fault = (code, message = code) => Object.assign(new Error(message), { code });
 
 function validateJob(input) {
-  if (!plain(input) || typeof input.name !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(input.name)
+  if (!plain(input) || !validJobName(input.name)
     || typeof input.repo !== 'string' || input.repo.length > 200
     || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(input.repo)
     || !Number.isSafeInteger(input.pr) || input.pr < 1
@@ -208,6 +209,36 @@ export class LocalRunner {
       this._available(); await this._storage();
       const identity = validateJob({ name: 'query', repo, pr, head, env: [] });
       return [...this.records.values()].some(r => ACTIVE.has(r.status) && sameHead(r.job, identity));
+    });
+  }
+
+  /** @param {string} name @returns {Promise<null|{repo:string,provider:string,launchToken:string}>} */
+  async credentialBinding(name) {
+    if (!validJobName(name)) return null;
+    return this._exclusive(async () => {
+      this._available();
+      const record = this.records.get(name);
+      if (!record || record.status !== 'running' || this.workers.get(name)?.controller.signal.aborted) return null;
+      let container;
+      try { container = await this._inspect(record); }
+      catch (error) {
+        if (['container_ownership_mismatch', 'invalid_inspect'].includes(error.code)) return null;
+        throw error;
+      }
+      if (!container?.state.Running || record.status !== 'running' || this.closing || this.fatal
+        || this.workers.get(name)?.controller.signal.aborted) return null;
+      const value = key => {
+        const entries = container.env.filter(item => item.startsWith(key + '='));
+        return entries.length === 1 ? entries[0].slice(key.length + 1) : undefined;
+      };
+      const repo = value('REPO'), provider = value('GIT_PROVIDER'), launchToken = value('GIT_TOKEN');
+      const identity = container.env.filter(item => item.startsWith('OCR_JOB_NAME='));
+      const rawDeadline = value('OCR_JOB_DEADLINE_AT'), deadline = Number(rawDeadline);
+      if (repo !== record.job.repo || !['github', 'gitea'].includes(provider)
+        || !launchToken || launchToken.length > 16384 || /[\s\x00-\x1f\x7f]/.test(launchToken)
+        || (identity.length && (identity.length !== 1 || value('OCR_JOB_NAME') !== name))
+        || !/^\d+$/.test(rawDeadline || '') || !Number.isSafeInteger(deadline) || deadline <= Date.now()) return null;
+      return { repo, provider, launchToken };
     });
   }
 
@@ -477,6 +508,7 @@ export class LocalRunner {
         const publicEnv = Object.fromEntries(record.job.env.map(e => [e.name, e.value]));
         for (const key of Object.keys(dynamic)) delete publicEnv[key];
         Object.assign(publicEnv, FIXED, { REPO: record.job.repo, PR_NUMBER: String(record.job.pr), HEAD_SHA: record.job.head,
+          OCR_JOB_NAME: record.job.name,
           OCR_JOB_DEADLINE_AT: String(Date.parse(record.startedAt) + this.deadlineSeconds * 1000) });
         const args = ['create', '--name', record.containerName, '--log-driver=none', '--network=host', '--read-only',
           '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=4g', '--cpus=2', `--user=${this.uid}:${this.gid}`,

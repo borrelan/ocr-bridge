@@ -145,10 +145,72 @@ test('receiver-generated Docker jobs preserve runtime-owned update protection', 
   assert.equal((await f.read(input.name)).job.env.some(item => item.name === 'OCR_NO_UPDATE'), false);
   const args = (await f.events()).find(event => event.type === 'create').args;
   assert.equal(args.filter(value => value === 'OCR_NO_UPDATE=1').length, 1);
+  assert.equal(args.filter(value => value === 'OCR_JOB_NAME=' + input.name).length, 1);
   const deadlines = args.filter(value => value.startsWith('OCR_JOB_DEADLINE_AT='));
   assert.equal(deadlines.length, 1);
   assert.equal(Number(deadlines[0].split('=')[1]), Date.parse((await f.read(input.name)).startedAt) + runner.deadlineSeconds * 1000);
   await assert.rejects(runner.enqueue(job('ocr-forged-deadline', { env: [{ name: 'OCR_JOB_DEADLINE_AT', value: '0' }] })), { code: 'reserved_env' });
+  await assert.rejects(runner.enqueue(job('ocr-forged-name', { env: [{ name: 'OCR_JOB_NAME', value: 'foreign' }] })), { code: 'reserved_env' });
+});
+
+test('credential binding inspects exact active Docker ownership without minting or persisting tokens', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const initial = f.make(); await initial.init(); await initial.close();
+  const name = 'OCR-Binding-'; // Both forms are admitted by the existing Docker job identity contract.
+  await seed(f, name, { running: true });
+  const file = path.join(f.daemon, 'ocrjob-' + name + '.container');
+  const native = JSON.parse(await fs.readFile(file, 'utf8'));
+  const save = async container => {
+    await fs.writeFile(file + '.binding', JSON.stringify(container)); await fs.rename(file + '.binding', file);
+  };
+  native.Config.Env.push('REPO=owner/repo', 'GIT_PROVIDER=github',
+    'OCR_JOB_DEADLINE_AT=' + (Date.now() + 86400000), 'FAKE_HOLD_MS=60000');
+  // This is a recovered pre-upgrade container without OCR_JOB_NAME.
+  await save(native);
+  const durable = await f.read(name); durable.containerId = native.Id;
+  await fs.writeFile(path.join(f.root, 'state/jobs', name + '.json'), JSON.stringify(durable));
+  const runner = f.make({ deadlineSeconds: 86400, resolveEnv: () => assert.fail('recovery/binding must not mint') });
+  await runner.init();
+  const expected = { repo: 'owner/repo', provider: 'github', launchToken: credentials.GIT_TOKEN };
+  assert.deepEqual(await runner.credentialBinding(name), expected);
+  native.Config.Env.push('OCR_JOB_NAME=' + name);
+  await save(native);
+  assert.deepEqual(await runner.credentialBinding(name), expected);
+  for (const mutate of [
+    c => { c.Config.Labels['ocr-bridge.root'] = 'foreign'; },
+    c => { c.Config.Labels['ocr-bridge.job'] = 'foreign'; },
+    c => { c.Config.Labels['ocr-bridge.run'] = 'foreign'; },
+    c => { c.Id = 'f'.repeat(64); },
+    c => { c.Config.Env.push('GIT_TOKEN=ambiguous'); },
+    c => { c.Config.Env = c.Config.Env.map(value => value.startsWith('REPO=') ? 'REPO=foreign/repo' : value); },
+    c => { c.Config.Env = c.Config.Env.map(value => value.startsWith('OCR_JOB_NAME=') ? 'OCR_JOB_NAME=foreign' : value); },
+    c => { c.Config.Env = c.Config.Env.map(value => value.startsWith('OCR_JOB_DEADLINE_AT=') ? 'OCR_JOB_DEADLINE_AT=1' : value); },
+  ]) {
+    const changed = structuredClone(native); mutate(changed);
+    await save(changed);
+    assert.equal(await runner.credentialBinding(name), null);
+    await save(native);
+  }
+  assert.equal(await runner.credentialBinding('ocr-unadmitted'), null);
+  assert.equal(await runner.credentialBinding('../escape'), null);
+  const record = runner.records.get(name);
+  record.status = 'queued'; assert.equal(await runner.credentialBinding(name), null);
+  record.status = 'running';
+  assert.deepEqual(await runner.credentialBinding(name), expected);
+  const metadata = await fs.readFile(path.join(f.root, 'state/jobs', name + '.json'), 'utf8');
+  assert.equal(metadata.includes(credentials.GIT_TOKEN), false);
+  assert.equal((await f.events()).some(event => ['create', 'start'].includes(event.type)), false);
+  native.State.Running = false; await save(native);
+  assert.equal(await runner.credentialBinding(name), null);
+  await runner.close();
+});
+
+test('launch-time credentials cannot override the runtime job name', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const runner = f.make({ resolveEnv: async () => ({ ...credentials, OCR_JOB_NAME: 'foreign' }) });
+  await runner.init(); await runner.enqueue(job('ocr-dynamic-name'));
+  assert.equal((await settled(f, 'ocr-dynamic-name')).status, 'failed');
+  assert.equal((await f.events()).some(event => event.type === 'create'), false);
 });
 
 test('Docker env-file receives a real stdin pipe and shell-looking values stay literal', { timeout: 10000 }, async t => {

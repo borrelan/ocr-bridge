@@ -202,7 +202,7 @@ test('large review budgets are opt-in and independent of the per-group context c
       ['500000', '250000'], ['123', undefined], [undefined, '456']]) {
       reset(root);
       const r = run({ BASE_REF: 'main', HEAD_SHA: head, OCR_REPORT_STYLE: style,
-        OCR_ANALYSIS: 'true', OCR_MAX_TOKENS: '64000',
+        OCR_ANALYSIS: 'true', OCR_MAX_TOKENS: '64000', OCR_TASK_TIMEOUT: '0',
         ...(review === undefined ? {} : { OCR_MAX_TOKENS_BUDGET: review }),
         ...(analysis === undefined ? {} : { OCR_ANALYSIS_MAX_TOKENS_BUDGET: analysis }),
       });
@@ -211,6 +211,7 @@ test('large review budgets are opt-in and independent of the per-group context c
       assert.match(r.reviews[0], /--from origin\/main --to origin\/pr-7 /);
       assert.match(r.reviews[0], /--analysis(?: |$)/);
       assert.match(r.reviews[0], /--max-tokens 64000(?: |$)/);
+      assert.match(r.reviews[0], /--timeout 0(?: |$)/);
       assert.doesNotMatch(r.reviews[0], /--resume|--exclude/);
       if (review === undefined) assert.doesNotMatch(r.reviews[0], /--max-tokens-budget/);
       else assert.match(r.reviews[0], new RegExp(`--max-tokens-budget ${review}(?: |$)`));

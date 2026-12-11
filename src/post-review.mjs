@@ -462,11 +462,55 @@ export const carryForwardSummary = (body, { head, base, previousHead, fromRef, s
   return `${lines.join('\n').replace(/\n{3,}/g, '\n\n')}\n\n${CHECKPOINT_PREFIX} ${head} base=${base} -->`;
 };
 
+// The launch token is a job-bound capability for the receiver, even after its
+// GitHub expiry. Fresh installation tokens stay only in this publisher's memory.
+export function githubTokenSource(env = process.env) {
+  const launchToken = env.GIT_TOKEN;
+  if (!launchToken || !env.OCR_RECEIVER_URL || !env.OCR_JOB_NAME) return launchToken;
+  let endpoint;
+  try {
+    const base = new URL(env.OCR_RECEIVER_URL);
+    if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password) throw new Error();
+    endpoint = new URL('/credentials', base);
+  } catch {
+    throw new Error('Review credential receiver was invalid.');
+  }
+  let current, renewAt = 0, failed;
+  return async () => {
+    if (failed) throw failed;
+    if (current && Date.now() < renewAt) return current;
+    let response, data;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST', redirect: 'error', cache: 'no-store',
+        headers: { Authorization: `Bearer ${launchToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job: env.OCR_JOB_NAME }), signal: AbortSignal.timeout(15000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error();
+      }
+      data = await response.json();
+    } catch {
+      failed = Object.assign(new Error('Review credential refresh failed.'), { code: 'credential_refresh_failed' });
+      throw failed;
+    }
+    if (typeof data?.token !== 'string' || !data.token || data.token.length > 16384 || /\s/.test(data.token)) {
+      failed = Object.assign(new Error('Review credential response was invalid.'), { code: 'credential_refresh_failed' });
+      throw failed;
+    }
+    current = data.token;
+    renewAt = Date.now() + 45 * 60 * 1000;
+    return current;
+  };
+}
+
 const apiRequest = async (api, provider, token, path, opts = {}) => {
+  const bearer = typeof token === 'function' ? await token() : token;
   const auth = provider === 'gitea'
-    ? { Authorization: `token ${token}`, Accept: 'application/json' }
+    ? { Authorization: `token ${bearer}`, Accept: 'application/json' }
     : {
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${bearer}`,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
     };
@@ -563,9 +607,10 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
   if (provider !== 'github' || !botLogin || !mode || mode === 'false') return result;
 
   const gql = async (query, variables) => {
+    const bearer = typeof token === 'function' ? await token() : token;
     const res = await fetch(process.env.GITHUB_GRAPHQL_URL || 'https://api.github.com/graphql', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, variables }),
     });
     const json = await res.json().catch(() => ({}));
@@ -625,7 +670,8 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
         { id: thread.id },
       );
       result.resolved += 1;
-    } catch {
+    } catch (error) {
+      if (error.code === 'credential_refresh_failed') throw error;
       console.error('resolve_outdated: thread could not be resolved.');
     }
   }
@@ -731,7 +777,7 @@ export async function main() {
   const api = provider === 'gitea'
     ? (process.env.GITEA_API_URL || '').replace(/\/$/, '')
     : (process.env.GITHUB_API_URL || DEFAULT_API);
-  const token = process.env.GIT_TOKEN;
+  const token = provider === 'gitea' ? process.env.GIT_TOKEN : githubTokenSource();
   const repo = process.env.REPO;
   const pr = process.env.PR_NUMBER;
   const sha = process.env.OCR_REVIEWED_HEAD || process.env.HEAD_SHA;
@@ -803,7 +849,8 @@ export async function main() {
       if (inline.length !== before) {
         console.error(`incremental: skipped ${before - inline.length} already-posted finding(s)`);
       }
-    } catch {
+    } catch (error) {
+      if (error.code === 'credential_refresh_failed') throw error;
       console.error('incremental lookup failed; inline publication withheld.');
       publicationWarnings.push({ code: 'dedupe_unavailable',
         message: 'Previous review comments could not be inspected; duplicate detection was unavailable. Inline publication was withheld.' });
@@ -827,6 +874,7 @@ export async function main() {
       await postReview(batch);
       posted += batch.length;
     } catch (err) {
+      if (err.code === 'credential_refresh_failed') throw err;
       if (![400, 422].includes(err.status)) {
         uncertain();
         failed.push(...batches.slice(index).flat());
@@ -842,6 +890,7 @@ export async function main() {
           await postReview([item]);
           posted += 1;
         } catch (singleErr) {
+          if (singleErr.code === 'credential_refresh_failed') throw singleErr;
           if (![400, 422].includes(singleErr.status)) {
             uncertain();
             failed.push(...batch.slice(itemIndex), ...batches.slice(index + 1).flat());
@@ -889,7 +938,8 @@ export async function main() {
       botLogin,
       mode: process.env.OCR_RESOLVE_OUTDATED || 'false',
     });
-  } catch {
+  } catch (error) {
+    if (error.code === 'credential_refresh_failed') throw error;
     console.error('resolve_outdated skipped: thread discovery unavailable.');
   }
 

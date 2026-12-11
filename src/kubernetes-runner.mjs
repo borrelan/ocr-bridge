@@ -10,11 +10,12 @@ export function kubernetesJobName(repo, pr, head, manual = false, now = Date.now
 }
 
 export function buildKubernetesJob(job, cfg, credentials = {}) {
-  const owned = ['OCR_NO_UPDATE', 'OCR_JOB_DEADLINE_AT'];
+  const owned = ['OCR_NO_UPDATE', 'OCR_JOB_DEADLINE_AT', 'OCR_JOB_NAME'];
   const env = [...job.env.filter((item) => !['OCR_MANUAL_REVIEW', ...owned].includes(item.name)),
     ...Object.entries(credentials).filter(([name]) => !owned.includes(name)).map(([name, value]) => ({ name, value })),
     // The adapter owns immutable-worker policy, as Docker's FIXED environment does.
     { name: 'OCR_NO_UPDATE', value: '1' },
+    { name: 'OCR_JOB_NAME', value: job.name },
     { name: 'OCR_JOB_DEADLINE_AT', value: String(Date.now() + (cfg.deadlineSeconds || 1800) * 1000) },
     { name: 'OCR_LLM_TOKEN', valueFrom: {
       secretKeyRef: { name: cfg.llmSecretName || 'ocr-llm', key: cfg.llmSecretKey || 'token' },
@@ -74,6 +75,37 @@ export class KubernetesRunner {
     return !(status.succeeded > 0 || status.failed > 0 || (status.conditions || []).some(
       (condition) => ['Complete', 'Failed'].includes(condition.type) && condition.status === 'True',
     ));
+  }
+
+  /** @param {string} name @returns {Promise<null|{repo:string,provider:string,launchToken:string}>} */
+  async credentialBinding(name) {
+    if (typeof name !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(name)) return null;
+    const job = await this.request(`/${name}`, { signal: AbortSignal.timeout(10000) });
+    const status = job?.status;
+    const started = Date.parse(status?.startTime), duration = job?.spec?.activeDeadlineSeconds;
+    if (job?.metadata?.name !== name || job.metadata.deletionTimestamp || job.metadata.namespace !== (this.cfg.namespace || 'ocr')
+      || job.metadata.labels?.['app.kubernetes.io/name'] !== 'ocr-job'
+      || !Number.isInteger(status?.active) || status.active < 1 || status.succeeded > 0 || status.failed > 0
+      || (status.conditions || []).some(condition => ['Complete', 'Failed'].includes(condition.type) && condition.status === 'True')
+      || !Number.isFinite(started) || !Number.isSafeInteger(duration) || duration <= 0
+      || started + duration * 1000 <= Date.now()) return null;
+    const containers = job.spec.template?.spec?.containers;
+    if (!Array.isArray(containers) || containers.length !== 1 || containers[0].name !== 'review') return null;
+    const env = containers[0].env;
+    if (!Array.isArray(env)) return null;
+    const value = key => {
+      const entries = env.filter(item => item?.name === key);
+      return entries.length === 1 && typeof entries[0].value === 'string' ? entries[0].value : undefined;
+    };
+    const repo = value('REPO'), provider = value('GIT_PROVIDER'), launchToken = value('GIT_TOKEN');
+    const identity = env.filter(item => item?.name === 'OCR_JOB_NAME');
+    const rawDeadline = value('OCR_JOB_DEADLINE_AT'), deadline = Number(rawDeadline);
+    if (typeof repo !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(repo)
+      || job.metadata.labels['ocr/repo'] !== slug(repo) || !['github', 'gitea'].includes(provider)
+      || !launchToken || launchToken.length > 16384 || /[\s\x00-\x1f\x7f]/.test(launchToken)
+      || (identity.length && (identity.length !== 1 || value('OCR_JOB_NAME') !== name))
+      || !/^\d+$/.test(rawDeadline || '') || !Number.isSafeInteger(deadline) || deadline <= Date.now()) return null;
+    return { repo, provider, launchToken };
   }
 
   // Kubernetes owns persistence, supervision and cleanup of accepted Jobs.

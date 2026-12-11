@@ -19,6 +19,11 @@ import { ownedGithubComment } from './comment-identity.mjs';
 
 const DEFAULT_COMMANDS = ['/review', '/ocr', '/open-code-review'];
 const DEFAULT_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+const validRepository = repo => typeof repo === 'string' && /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repo)
+  && !repo.split('/').some(part => part === '.' || part === '..');
+const repositoryAllowed = (repo, cfg) => validRepository(repo)
+  && (!(cfg.allowedOwners.length || cfg.allowedRepos.length)
+    || cfg.allowedOwners.includes(repo.split('/')[0].toLowerCase()) || cfg.allowedRepos.includes(repo.toLowerCase()));
 
 let cachedPrivateKey;
 let cachedApp;
@@ -198,11 +203,17 @@ const gh = async (base, path, token, opts = {}) => {
 };
 
 export async function installationToken(repo, cfg = config()) {
+  if (!validRepository(repo)) throw new Error('Invalid review repository');
   const jwt = appJwt(cfg.appId);
-  const installation = await gh(cfg.gh, `/repos/${repo}/installation`, jwt);
+  const installation = await gh(cfg.gh, `/repos/${repo}/installation`, jwt, { signal: AbortSignal.timeout(10000) });
+  if (!Number.isSafeInteger(installation?.id) || installation.id < 1) throw new Error('Invalid installation response');
   const result = await gh(cfg.gh, `/app/installations/${installation.id}/access_tokens`, jwt, {
-    method: 'POST',
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repositories: [repo.split('/')[1]] }), signal: AbortSignal.timeout(10000),
   });
+  if (typeof result?.token !== 'string' || !result.token || result.token.length > 16384 || /[\s\x00-\x1f\x7f]/.test(result.token)) {
+    throw new Error('Invalid installation credential');
+  }
   return result.token;
 }
 
@@ -271,8 +282,7 @@ export function buildReviewJob({
   repo, pr, base, head, token, provider = 'github',
   manual = false, instruction, prTitle, prBody, checkpoint, cfg = config(), now = Date.now(),
 }) {
-  if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(String(repo))
-    || String(repo).split('/').some((part) => part === '.' || part === '..')
+  if (!validRepository(repo)
     || !Number.isSafeInteger(pr) || pr < 1 || !/^[a-f0-9]{40}$/i.test(String(head))
     || typeof base !== 'string' || !base || base.length > 255 || /[\x00-\x20\x7f]/.test(base)) {
     throw new Error('Invalid review repository, pull request, commit or base ref');
@@ -486,9 +496,7 @@ async function handle(provider, event, payload, runner) {
   const cfg = config();
   const repo = payload.repository?.full_name;
   if (!repo) return;
-  const admitted = cfg.allowedOwners.includes(String(repo).split('/')[0].toLowerCase())
-    || cfg.allowedRepos.includes(String(repo).toLowerCase());
-  if ((cfg.allowedOwners.length || cfg.allowedRepos.length) && !admitted) {
+  if (!repositoryAllowed(repo, cfg)) {
     metrics.ignored += 1; return;
   }
   const isGitea = provider === 'gitea';
@@ -575,9 +583,69 @@ async function handle(provider, event, payload, runner) {
   }
 }
 
+// The original launch token is a capability for this active native job only,
+// even after its GitHub API lifetime expires. Never accept caller-supplied repo identity.
+function credentialRequest(req, res, runner, setupMode) {
+  const reply = (status, value) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(value));
+  };
+  const refuse = status => reply(status, { error: status === 401 ? 'unauthorized' : 'credentials_unavailable' });
+  const authorization = req.headers.authorization;
+  const bearer = typeof authorization === 'string' && /^Bearer ([!-~]+)$/i.exec(authorization);
+  const length = req.headers['content-length'];
+  if (setupMode) { req.resume(); refuse(503); return; }
+  if (!bearer || req.headersDistinct.authorization?.length !== 1
+    || !/^application\/json(?:\s*;.*)?$/i.test(req.headers['content-type'] || '')
+    || (length !== undefined && (!/^\d+$/.test(length) || Number(length) > 1024))) {
+    req.resume(); refuse(401); return;
+  }
+  const chunks = []; let size = 0;
+  req.on('error', () => refuse(401));
+  req.on('data', chunk => {
+    if (res.writableEnded) return;
+    size += chunk.length;
+    if (size > 1024) { chunks.length = 0; refuse(401); return; }
+    chunks.push(chunk);
+  });
+  req.on('end', async () => {
+    if (res.writableEnded || req.aborted) return;
+    let body;
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+    catch { refuse(401); return; }
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1
+      || typeof body.job !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(body.job)) {
+      refuse(401); return;
+    }
+    try {
+      const cfg = config();
+      if (cfg.setupMode || typeof runner?.credentialBinding !== 'function') { refuse(503); return; }
+      if (!cfg.providers.includes('github')) { refuse(401); return; }
+      const binding = await runner.credentialBinding(body.job);
+      if (!binding || binding.provider !== 'github' || !repositoryAllowed(binding.repo, cfg)
+        || typeof binding.launchToken !== 'string' || !binding.launchToken) { refuse(401); return; }
+      const { repo, provider, launchToken } = binding;
+      // Fixed-size hashes avoid leaking the capability length through comparison.
+      const digest = token => crypto.createHash('sha256').update(token).digest();
+      if (!crypto.timingSafeEqual(digest(bearer[1]), digest(launchToken))) { refuse(401); return; }
+      if (res.destroyed) return;
+      const token = await installationToken(repo, cfg);
+      const current = await runner.credentialBinding(body.job);
+      if (!current || current.repo !== repo || current.provider !== provider
+        || typeof current.launchToken !== 'string'
+        || !crypto.timingSafeEqual(digest(current.launchToken), digest(launchToken))) { refuse(401); return; }
+      reply(200, { token });
+    } catch { refuse(503); }
+  });
+}
+
 export function createServer({ runner, setupMode = false } = {}) {
   if (!setupMode && !runner) runner = new KubernetesRunner(config(), resolveJobEnv);
   return http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/credentials') {
+      credentialRequest(req, res, runner, setupMode); return;
+    }
     if (req.method === 'GET' && req.url === '/healthz') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok');

@@ -56,12 +56,26 @@ accounting and checkpoint safety remain common to both styles. The bridge flag
 is not a new flag added to the upstream OCR binary.
 
 Set `OCR_ANALYSIS_MAX_TOKENS_BUDGET=0` for unlimited total walkthrough tokens.
-Leave `OCR_MAX_TOKENS_BUDGET` unset for no total file-review token cap. These are
-separate from model context/output limits and `OCR_JOB_DEADLINE_SECONDS`; an
-unlimited token budget does not remove the job's wall-clock deadline. Activate
+Set `OCR_MAX_TOKENS_BUDGET=0` for no total file-review token cap and
+`OCR_TASK_TIMEOUT=0` to disable OCR's shorter per-subtask time budget. The example
+profile uses `OCR_JOB_DEADLINE_SECONDS=86400`: a 24-hour ceiling for preparation,
+review and publication together, with the final minute reserved for publishing
+partial results if that ceiling is reached. This is a temporary calibration
+profile for large branches, to revisit after complete runs. Model context/output
+limits and native per-subtask tool-round rules remain separate. Activate
 the qualified worker image and restart the receiver after changing `.env.local`.
 Already-admitted jobs retain their captured settings; changing the file does not
 retroactively rewrite queued work or an already-published review.
+
+For reviews lasting more than an hour, set `OCR_RECEIVER_URL` to the internal
+receiver base URL reachable by the worker. GitHub installation tokens expire
+after one hour. The publisher obtains a fresh repository-scoped token from the
+receiver before publication and renews it on demand during long publication.
+The App key stays on the receiver. Its private `/credentials` route authenticates
+the original launch token against the same active native job/container; it stops
+issuing credentials when that job is terminal. Publish only `/webhook` through
+the tunnel, keeping `/credentials`, `/report` and `/metrics` internal. Existing
+short-lived integrations without a receiver URL retain their launch-token path.
 
 ## GitHub App and publication
 
