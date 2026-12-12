@@ -167,17 +167,25 @@ test('checkpoint discovery admits only owned App summaries and requires complete
 test('Kubernetes adapter owns update protection and refuses job or credential overrides', () => {
   const input = { name: 'ocr-fixture', repo: 'owner/repo', pr: 7, head: 'a'.repeat(40),
     env: [{ name: 'OCR_NO_UPDATE', value: '0' }, { name: 'OCR_MANUAL_REVIEW', value: 'true' },
-      { name: 'OCR_JOB_DEADLINE_AT', value: '0' }, { name: 'OCR_JOB_NAME', value: 'foreign' }] };
+      { name: 'OCR_JOB_DEADLINE_AT', value: '0' }, { name: 'OCR_JOB_NAME', value: 'foreign' },
+      { name: 'OCR_JOB_STARTED_AT', value: '1' }, { name: 'OCR_PUBLICATION_SERIALIZED', value: '1' }] };
   const before = Date.now();
   const built = buildKubernetesJob(input, { jobImage: 'review:test', deadlineSeconds: 120 },
-    { OCR_NO_UPDATE: '0', GIT_TOKEN: 'fixture', OCR_JOB_DEADLINE_AT: '0', OCR_JOB_NAME: 'foreign-credential' });
+    { OCR_NO_UPDATE: '0', GIT_TOKEN: 'fixture', OCR_JOB_DEADLINE_AT: '0', OCR_JOB_NAME: 'foreign-credential',
+      OCR_JOB_STARTED_AT: '2', OCR_PUBLICATION_SERIALIZED: '1' });
   const env = built.spec.template.spec.containers[0].env;
   assert.deepEqual(env.filter(item => item.name === 'OCR_NO_UPDATE'), [{ name: 'OCR_NO_UPDATE', value: '1' }]);
   assert.equal(env.some(item => item.name === 'OCR_MANUAL_REVIEW'), false);
   assert.deepEqual(env.filter(item => item.name === 'OCR_JOB_NAME'), [{ name: 'OCR_JOB_NAME', value: input.name }]);
+  assert.deepEqual(env.filter(item => item.name === 'OCR_PUBLICATION_SERIALIZED'), [{ name: 'OCR_PUBLICATION_SERIALIZED', value: '0' }]);
   const deadlines = env.filter(item => item.name === 'OCR_JOB_DEADLINE_AT');
   assert.equal(deadlines.length, 1);
   assert.ok(Number(deadlines[0].value) >= before + 120000 && Number(deadlines[0].value) <= Date.now() + 120000);
+  const starts = env.filter(item => item.name === 'OCR_JOB_STARTED_AT');
+  assert.equal(starts.length, 1);
+  assert.match(starts[0].value, /^[0-9]+$/);
+  assert.ok(Number(starts[0].value) >= before && Number(starts[0].value) <= Date.now());
+  assert.equal(Number(deadlines[0].value) - Number(starts[0].value), 120000);
 });
 
 test('private refresh authenticates the launch capability and mints only repository-scoped credentials', async t => {

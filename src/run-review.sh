@@ -275,6 +275,16 @@ fs.writeFileSync(process.env.OCR_TMPDIR + "/rule.json", JSON.stringify(merged));
 '
 RULE_ARGS=(--rule "$TMPD/rule.json")
 
+# Keep policy identity separate from prior-finding context. The latter changes
+# every run and must not masquerade as a changed review policy.
+if [ "$PROVIDER" = github ] && [ -n "${OCR_JOB_STARTED_AT:-}" ]; then
+  node "$POSTER" --review-context "$TMPD/rule.json" > "$TMPD/review-context.json"
+  OCR_REVIEW_POLICY_SHA="$(node -e 'const fs=require("node:fs"); const v=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(!/^[a-f0-9]{64}$/.test(v.policySha))process.exit(1); process.stdout.write(v.policySha)' "$TMPD/review-context.json")"
+else
+  OCR_REVIEW_POLICY_SHA="$(node -e 'const fs=require("node:fs"),c=require("node:crypto"); process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$TMPD/rule.json")"
+fi
+export OCR_REVIEW_POLICY_SHA
+
 # Requirement/business context (PR title + description) goes through
 # `--background`, which OCR injects into the plan and main prompts. The receiver
 # already trims it to the recommended 2000 characters; clamp again here so a

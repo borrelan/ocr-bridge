@@ -10,13 +10,16 @@ export function kubernetesJobName(repo, pr, head, manual = false, now = Date.now
 }
 
 export function buildKubernetesJob(job, cfg, credentials = {}) {
-  const owned = ['OCR_NO_UPDATE', 'OCR_JOB_DEADLINE_AT', 'OCR_JOB_NAME'];
+  const owned = ['OCR_NO_UPDATE', 'OCR_JOB_DEADLINE_AT', 'OCR_JOB_NAME', 'OCR_JOB_STARTED_AT', 'OCR_PUBLICATION_SERIALIZED'];
+  const now = Date.now();
   const env = [...job.env.filter((item) => !['OCR_MANUAL_REVIEW', ...owned].includes(item.name)),
     ...Object.entries(credentials).filter(([name]) => !owned.includes(name)).map(([name, value]) => ({ name, value })),
     // The adapter owns immutable-worker policy, as Docker's FIXED environment does.
     { name: 'OCR_NO_UPDATE', value: '1' },
     { name: 'OCR_JOB_NAME', value: job.name },
-    { name: 'OCR_JOB_DEADLINE_AT', value: String(Date.now() + (cfg.deadlineSeconds || 1800) * 1000) },
+    { name: 'OCR_JOB_STARTED_AT', value: String(now) },
+    { name: 'OCR_PUBLICATION_SERIALIZED', value: '0' },
+    { name: 'OCR_JOB_DEADLINE_AT', value: String(now + (cfg.deadlineSeconds || 1800) * 1000) },
     { name: 'OCR_LLM_TOKEN', valueFrom: {
       secretKeyRef: { name: cfg.llmSecretName || 'ocr-llm', key: cfg.llmSecretKey || 'token' },
     } },

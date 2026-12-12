@@ -14,6 +14,8 @@ remains the default; select `OCR_REPORT_STYLE=extended` or worker `--extended`
 for the richer report. Installation settings and credentials
 belong outside version control; only generic examples are published.
 
+The single-worker Docker path maintains [one evolving GitHub review report](docs/review-report.md#evolving-github-reviews), updating existing finding threads and tracking resolved/reopened findings without reposting the entire review on each push.
+
 It is a webhook receiver — not a GitHub Action — so it works with a **GitHub
 App** *or* **Gitea**, keeps long reviews off your CI runners, and talks to any
 OpenAI-compatible LLM endpoint (vLLM, LiteLLM, MLflow AI Gateway, Ollama Cloud,

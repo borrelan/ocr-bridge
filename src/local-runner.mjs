@@ -14,7 +14,8 @@ const LOG_LIMIT = 8 * 1024 * 1024;
 const META_LIMIT = 128 * 1024;
 const SECRET = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIALS?|API_KEY|ACCESS_KEY)(?:$|_)/i;
 const FIXED = { HOME: '/tmp/ocr-home', OCR_HOME: '/tmp/ocr-home', OCR_TMPDIR: '/tmp',
-  TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '', OCR_JOB_NAME: '' };
+  TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '', OCR_JOB_NAME: '', OCR_JOB_STARTED_AT: '',
+  OCR_PUBLICATION_SERIALIZED: '' };
 const plain = v => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 const validJobName = name => typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(name);
 const validRef = v => typeof v === 'string' && v.length > 0 && v.length <= 1024
@@ -509,6 +510,8 @@ export class LocalRunner {
         for (const key of Object.keys(dynamic)) delete publicEnv[key];
         Object.assign(publicEnv, FIXED, { REPO: record.job.repo, PR_NUMBER: String(record.job.pr), HEAD_SHA: record.job.head,
           OCR_JOB_NAME: record.job.name,
+          OCR_JOB_STARTED_AT: String(Date.parse(record.startedAt)),
+          OCR_PUBLICATION_SERIALIZED: this.maxRunning === 1 ? '1' : '0',
           OCR_JOB_DEADLINE_AT: String(Date.parse(record.startedAt) + this.deadlineSeconds * 1000) });
         const args = ['create', '--name', record.containerName, '--log-driver=none', '--network=host', '--read-only',
           '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=4g', '--cpus=2', `--user=${this.uid}:${this.gid}`,

@@ -1,6 +1,7 @@
 # Pull request review report contract
 
-`src/post-review.mjs` is the single report formatter and publisher. It consumes
+`src/post-review.mjs` is the report entrypoint and formatter; its shared lifecycle,
+coverage, API and thread modules own their respective boundaries. It consumes
 the existing OCR JSON result; it does not call an LLM, execute the reviewed
 repository's tests/builds, approve PRs, edit the PR description, or apply fixes.
 The optional extended GitHub presentation takes inspiration from [Cubic's documented summaries
@@ -117,7 +118,7 @@ arrays are reported as `unknown`. Native `summary.files_reviewed` is the
 dispatchable selected count, even on failure; it is never used as the completed
 count. For example, 948 selected with 9 completed and 939 failed means 9 reviewed,
 not 948. Reused coverage is identified separately from work completed in this run.
-Completion admission validates item IDs, matching selected/terminal identities,
+Completion admission validates item IDs and source fingerprints, matching selected/terminal identities,
 disjoint terminal partitions, exhaustive selection coverage and excluded-set
 separation. An empty failed array alone cannot advance a checkpoint.
 Coverage failures and producer warnings are shown separately. Diagnostic lists
@@ -185,7 +186,7 @@ admitted = posted inline + already reported + summary-only + unplaced
 
 Within a run, exact path/category/code/explanation identities collapse to the
 highest severity. Different explanations at the same snippet survive. Across
-pushes, suppression requires the same path, overlapping anchors, and a matching
+legacy reports without bound lifecycle context, suppression requires the same path, overlapping anchors, and a matching
 SHA-256 fingerprint of that identity plus severity. Escalation remains visible.
 Without matching fingerprints, only identical nonempty rendered bodies can
 match. Historical Important/Nit bodies without fingerprints may match their
@@ -193,6 +194,59 @@ exact safe native rendering at an overlapping anchor, even after a style switch.
 New native/extended GitHub comments carry the same severity-sensitive fingerprint.
 Location alone never matches; this is conservative exact deduplication,
 not semantic root-cause recognition. Moved/rephrased findings may be repeated.
+
+## Evolving GitHub reviews
+
+The serialized Docker worker maintains one cumulative report and stable finding
+identities. Existing finding comments are updated with `PATCH`; only genuinely
+new findings enter new inline review batches. Those batches have an empty review
+body: the full report stays in its original sticky comment. GitHub cannot add new
+threads to a submitted review or move an existing comment's anchor. A moved finding
+therefore keeps its thread and gains a link to its latest reviewed source location.
+
+The report records new, open, updated, resolved, reopened and not-rechecked
+findings. Resolution means a finding was absent from a complete full review that
+covered its file under the same base and review policy. It does not claim execution
+of a fix. Partial, incremental, failed, waived, excluded or unassessed work cannot
+clear historical findings merely by omitting them. A recurrence reuses the original
+logical identity and thread. Replaying the same run does not count another recurrence.
+
+Line and severity changes preserve identity. For changed explanations, native
+review receives the relevant historical IDs in file-specific rules. It can return
+`[OCR-ID:<id>]` at the start of a finding's content; the publisher removes this
+internal reference and validates it against owned history and file scope. Unknown,
+conflicting or cross-file references do not reassign historical issues. Unreferenced
+same-code ambiguity is retained for inspection, never guessed to be a fixed issue.
+Distinct defects at the same snippet remain distinct.
+
+Historical context is composed through native `ocr delegate rule --format json`.
+The wrapper preserves its resolved rules, original ordered fallback rules and
+include/exclude settings. It adds only the relevant file's prior findings. A policy
+hash is captured before adding history, so each new history snapshot does not
+pretend that the substantive review policy changed.
+
+The owned sticky contains a versioned, scoped, compressed `ocr-lifecycle:v1`
+ledger. Inline `ocr-issue` markers are delivery receipts. Publication intent is
+saved before creating comments; uncertain creates are recovered by inspecting
+owned receipts, not blindly replayed. Corrupt or foreign-scope history is refused
+rather than silently reset. Complete discovery, current-head checks and the
+runtime-owned generation stamp prevent older runs from replacing newer results.
+Physical GitHub comment limits are checked before writes; oversized reports fail
+explicitly with the native result retained, rather than dropping findings.
+
+Lifecycle publication requires the runner's `OCR_PUBLICATION_SERIALIZED=1`
+capability. The single-worker Docker runner supplies it; it is not a user setting.
+Parallel Docker execution and upstream Kubernetes Jobs do not claim this capability
+and retain legacy reporting. They cannot overwrite an existing lifecycle ledger.
+GitHub provides no documented compare-and-swap update for issue comments, so
+conditional HTTP headers are not presented as a concurrency lock.
+
+Finding history and GitHub's conversation state are separate. With
+`OCR_RESOLVE_OUTDATED=off`, remote conversation resolution remains untouched.
+Explicit `report` only previews eligible actions. Explicit `true` may synchronize
+qualified, fully bot-owned threads; human discussion and human-resolved threads
+are protected. A reopened logical finding remains visible in the report even
+when automatic conversation changes are disabled.
 
 ## Persistence and ownership boundaries
 
@@ -234,17 +288,21 @@ carry finite status messages and a numeric `status` property without response
 bodies, URLs or provider exception text. Operational publication warnings and
 CLI failures do not project raw exceptions.
 
-A patch-identical rebase carries the previous report forward, updates
-identity/checkpoint metadata and marks the report Carried without another model
-round. Inline fallback delivery does not change model coverage.
+A patch-identical rebase can carry a legacy report forward without another model
+round. Reports with lifecycle state instead require the guarded review path; a
+legacy carry-forward cannot bypass its current-head and generation fences.
+Inline fallback delivery does not change model coverage. Same-run recovery
+preserves the round and nits routing, and unresolved delivery uncertainty blocks
+checkpoint advancement even when a finding is no longer selected inline.
 
 Outdated-thread cleanup remains opt-in/report-only according to existing
 configuration. It only considers the verified bot's own threads. Every observed
 author must be that Bot, replies must be complete (`hasNextPage: false`), and a
 current finding must not cover the thread. Human replies, missing reply metadata
 or further reply pages prevent resolution. Outdated status is not presented as
-executed proof of a fix. Thread enumeration remains bounded to the first 100;
-skipping additional threads cannot authorize a mutation.
+executed proof of a fix. Legacy thread enumeration retains its first-page behavior. Lifecycle synchronization
+requires complete paginated discovery and checks the assessed head before each
+mutation; a subsequent PR push stops synchronization.
 
 ## Validation and compatibility review
 
@@ -268,8 +326,10 @@ unknown legacy coverage, reused items, missing/duplicate/overlapping or mismatch
 terminal items, excluded-set overlap, waived items and contradictory run failure.
 Shell regressions prove absent/zero/explicit budget mapping in both styles,
 independent context ceilings and an unchanged full input range.
-All publication regressions stay in the existing cohesive poster test module
-and reuse its loopback API harness rather than introducing a second framework.
+Publisher, lifecycle and thread regression modules reuse the shared loopback API
+harness. Four sequential publisher invocations prove one report, stable threads,
+new-only batches and resolved/reopened history. Recovery cases cover ambiguous
+creates, late receipts, stale generations, malformed history and retained checkpoints.
 Style regressions prove native defaults, exactly one primary reviewed/skip/failure
 notice, no extended overview in native mode, CLI precedence, invalid-style zero
 requests, legacy carry-forward, cross-style exact deduplication, authenticated
@@ -285,7 +345,8 @@ is the sole persisted checkpoint writer. No parallel formatter, runtime store or
 controller was introduced. Publication uses bounded batches and stops at
 uncertain outcomes; there is no new retry owner. A summary write itself can also
 have an uncertain remote outcome: the process fails nonzero and does not retry
-the write. Remote transactionality and per-PR fencing remain parent concerns.
+the write. The single-worker Docker runner supplies the publication fence; parallel runners
+cannot overwrite lifecycle reports. GitHub comment writes are not transactional.
 Parent receiver/runner wiring, concurrency fencing, independent review and the
 real GitHub App path remain integration proof owned by the parent. Mock passing
 counts are not deployment or independent product acceptance.

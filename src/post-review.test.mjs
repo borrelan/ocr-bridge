@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createHash } from 'node:crypto';
 import {
   severityRank,
   severityPrefix as formatSeverityPrefix,
@@ -29,6 +30,7 @@ import {
   main as publishMain,
 } from './post-review.mjs';
 import { parseCheckpoint } from './receiver.mjs';
+import { mockGithub, postWith } from './review-test-helpers.mjs';
 
 const run = promisify(execFile);
 const here = path.dirname(new URL(import.meta.url).pathname);
@@ -42,6 +44,7 @@ const carryForwardSummary = (body, options) => formatCarryForward(body, { style:
 // Native v1 manifests partition selected identities into terminal outcomes.
 const coverageItems = (count, offset = 0) => Array.from({ length: count }, (_, i) => ({
   item_id: (i + offset + 1).toString(16).padStart(64, '0'), path: `src/file-${i + offset}.py`,
+  fingerprint: createHash('sha256').update('fixture-source:' + (i + offset)).digest('hex'),
 }));
 const nativeManifest = (coverage = {}, terminal_state = 'complete') => {
   const selected = coverageItems(1);
@@ -553,65 +556,6 @@ test('carry-forward moves the checkpoint, keeps the review and replaces an earli
   assert.deepEqual(parseCheckpoint(twice), { head: 'e'.repeat(40), base: 'f'.repeat(40) });
 });
 
-// A mock GitHub API whose PR already has a sticky summary from `round` reviews.
-const mockGithub = async (stickyBody, {
-  issuePages, reviewPages, failInline = false, discoveryStatus = 200, inlineResponses = [],
-  authenticatedLogin = 'alice', userStatus = 200,
-  requiredToken, launchToken, credentialResponse, onRequest, summaryResponse,
-} = {}) => {
-  const received = [];
-  let reviewAttempt = 0;
-  const server = http.createServer((req, res) => {
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', () => {
-      received.push({ method: req.method, url: req.url, body });
-      onRequest?.(req);
-      const json = (code, payload) => {
-        res.writeHead(code, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(payload));
-      };
-      if (req.url === '/credentials' && requiredToken) {
-        if (req.headers.authorization !== `Bearer ${launchToken}` || JSON.parse(body).job !== 'ocr-long-review') {
-          return json(401, {});
-        }
-        const value = credentialResponse?.() || { status: 200, body: { token: requiredToken } };
-        return json(value.status, value.body);
-      }
-      if (requiredToken && req.url !== '/report' && req.headers.authorization !== `Bearer ${requiredToken}`) {
-        return json(401, {});
-      }
-      if (req.url === '/report') return json(200, {});
-      const page = Number(new URL(req.url, 'http://localhost').searchParams.get('page') || 1);
-      if (req.method === 'GET' && req.url === '/user') return json(userStatus,
-        userStatus === 200 ? { login: authenticatedLogin } : { message: 'private provider exception' });
-      if (req.method === 'GET' && req.url.endsWith('/pulls/1/reviews')) return json(200, []);
-      if (req.method === 'GET' && req.url.includes('/pulls/1/comments')) {
-        return json(discoveryStatus, discoveryStatus === 200 ? reviewPages?.[page - 1] || []
-          : { message: 'private provider exception' });
-      }
-      if (req.method === 'GET' && req.url.includes('/issues/1/comments')) {
-        return json(200, issuePages?.[page - 1] || (stickyBody ? [{
-          id: 9, body: stickyBody, user: { login: 'bot[bot]', type: 'Bot' },
-          performed_via_github_app: { id: 77 },
-        }] : []));
-      }
-      if (req.method === 'POST' && req.url.includes('/pulls/1/reviews')) {
-        const status = inlineResponses[reviewAttempt++];
-        if (status === 'disconnect') return req.socket.destroy();
-        if (status) return json(status, status >= 400 ? { message: 'private provider exception' } : { id: 2 });
-        return json(failInline ? 422 : 200, failInline ? { message: 'private provider exception' } : { id: 2 });
-      }
-      if (req.method === 'PATCH' && req.url.includes('/issues/comments/9')) return json(200, { id: 9 });
-      if (req.method === 'POST' && req.url.includes('/issues/1/comments')) return json(200, summaryResponse || { id: 3 });
-      if (req.url.includes('/graphql')) return json(200, { data: {} });
-      return json(404, { message: 'not found' });
-    });
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { received, server, url: `http://127.0.0.1:${server.address().port}` };
-};
-
 const findingsResult = (dir) => {
   const result = path.join(dir, 'result.json');
   fs.writeFileSync(result, JSON.stringify({
@@ -627,31 +571,6 @@ const findingsResult = (dir) => {
   }));
   return result;
 };
-
-const postWith = async (url, result, extra = {}) => run(process.execPath, ['post-review.mjs', ...result], {
-  cwd: here,
-  env: {
-    ...process.env,
-    GITHUB_API_URL: url,
-    GIT_PROVIDER: 'github',
-    OCR_GITHUB_APP_ID: '77',
-    OCR_BOT_LOGIN: '',
-    GITHUB_GRAPHQL_URL: `${url}/graphql`,
-    GIT_TOKEN: 't',
-    REPO: 'o/r',
-    PR_NUMBER: '1',
-    HEAD_SHA: 'abc1234',
-    OCR_INCREMENTAL: 'true',
-    OCR_RESOLVE_OUTDATED: 'false',
-    OCR_RECEIVER_URL: '',
-    OCR_REVIEWED_HEAD: 'c'.repeat(40),
-    OCR_BASE_SHA: 'd'.repeat(40),
-    OCR_FROM_REF: 'd'.repeat(40),
-    OCR_REVIEW_MODE: 'full',
-    OCR_REPORT_STYLE: 'extended',
-    ...extra,
-  },
-});
 
 test('a long review publishes once with refreshed credentials instead of its expired launch token', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-long-review-'));

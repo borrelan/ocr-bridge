@@ -67,7 +67,12 @@ exit 0
 fs.appendFileSync(${JSON.stringify(path.join(root, 'poster.log'))},
   JSON.stringify({ argv: process.argv.slice(2), head: process.env.OCR_REVIEWED_HEAD,
     base: process.env.OCR_BASE_SHA, previous: process.env.CHECKPOINT_SHA,
+    policy: process.env.OCR_REVIEW_POLICY_SHA,
     result: process.argv[2]?.startsWith('--') ? undefined : JSON.parse(fs.readFileSync(process.argv[2], 'utf8')) }) + '\\n');
+if (process.argv[2] === '--review-context') {
+  if (process.env.CONTEXT_FAIL === '1') process.exit(1);
+  console.log(JSON.stringify({policySha:'e'.repeat(64),contextualPaths:0}));
+}
 process.exit(Number(process.env.POSTER_EXIT || 0));
 `);
   const publish = (refs) => {
@@ -111,6 +116,27 @@ process.exit(Number(process.env.POSTER_EXIT || 0));
 const reset = (root) => {
   for (const name of ['ocr.log', 'ocr-config.log', 'poster.log']) fs.rmSync(path.join(root, name), { force: true });
 };
+
+test('new native jobs compose historical context before inference and pass the original policy identity', t => {
+  const f = setup(); t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(f.root, 'tmp'));
+  const base = commit(f.work, 'base.txt', 'base\n', 'base');
+  const head = commit(f.work, 'src/a.rs', 'fn a() {}\n', 'change');
+  f.publish({ 'refs/heads/main': base, 'refs/pull/7/head': head });
+  const env = { BASE_REF: 'main', HEAD_SHA: head, OCR_JOB_STARTED_AT: String(Date.now()), OCR_PUBLICATION_SERIALIZED: '1' };
+  const result = f.run(env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.posts.length, 2);
+  assert.equal(result.posts[0].argv[0], '--review-context');
+  assert.equal(result.posts[1].policy, 'e'.repeat(64));
+  assert.equal(result.reviews.length, 1);
+  reset(f.root);
+  const failed = f.run({ ...env, CONTEXT_FAIL: '1' });
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.equal(failed.reviews.length, 0, 'failed history composition cannot start inference');
+  assert.equal(failed.posts.length, 2, 'one context attempt and one finite failure publication');
+  assert.equal(failed.posts[1].result.status, 'failed');
+});
 
 test('the job deadline publishes the native partial result and never starts a fallback', t => {
   const f = setup(); t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));

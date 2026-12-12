@@ -146,11 +146,26 @@ test('receiver-generated Docker jobs preserve runtime-owned update protection', 
   const args = (await f.events()).find(event => event.type === 'create').args;
   assert.equal(args.filter(value => value === 'OCR_NO_UPDATE=1').length, 1);
   assert.equal(args.filter(value => value === 'OCR_JOB_NAME=' + input.name).length, 1);
+  assert.deepEqual(args.filter(value => value.startsWith('OCR_PUBLICATION_SERIALIZED=')), ['OCR_PUBLICATION_SERIALIZED=1']);
+  const starts = args.filter(value => value.startsWith('OCR_JOB_STARTED_AT='));
+  assert.deepEqual(starts, ['OCR_JOB_STARTED_AT=' + Date.parse((await f.read(input.name)).startedAt)]);
+  assert.match(starts[0], /^OCR_JOB_STARTED_AT=[0-9]+$/);
+  assert.equal((await f.read(input.name)).job.env.some(item => item.name === 'OCR_JOB_STARTED_AT'), false);
   const deadlines = args.filter(value => value.startsWith('OCR_JOB_DEADLINE_AT='));
   assert.equal(deadlines.length, 1);
   assert.equal(Number(deadlines[0].split('=')[1]), Date.parse((await f.read(input.name)).startedAt) + runner.deadlineSeconds * 1000);
   await assert.rejects(runner.enqueue(job('ocr-forged-deadline', { env: [{ name: 'OCR_JOB_DEADLINE_AT', value: '0' }] })), { code: 'reserved_env' });
   await assert.rejects(runner.enqueue(job('ocr-forged-name', { env: [{ name: 'OCR_JOB_NAME', value: 'foreign' }] })), { code: 'reserved_env' });
+  await assert.rejects(runner.enqueue(job('ocr-forged-start', { env: [{ name: 'OCR_JOB_STARTED_AT', value: '1' }] })), { code: 'reserved_env' });
+  await assert.rejects(runner.enqueue(job('ocr-forged-serial', { env: [{ name: 'OCR_PUBLICATION_SERIALIZED', value: '1' }] })), { code: 'reserved_env' });
+});
+
+test('parallel Docker workers cannot claim serialized publication', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make({ maxRunning: 2 }); await runner.init();
+  await runner.enqueue(job('ocr-parallel-publication'));
+  assert.equal((await settled(f, 'ocr-parallel-publication')).status, 'succeeded');
+  const args = (await f.events()).find(event => event.type === 'create').args;
+  assert.deepEqual(args.filter(value => value.startsWith('OCR_PUBLICATION_SERIALIZED=')), ['OCR_PUBLICATION_SERIALIZED=0']);
 });
 
 test('credential binding inspects exact active Docker ownership without minting or persisting tokens', { timeout: 10000 }, async t => {
@@ -165,7 +180,8 @@ test('credential binding inspects exact active Docker ownership without minting 
   };
   native.Config.Env.push('REPO=owner/repo', 'GIT_PROVIDER=github',
     'OCR_JOB_DEADLINE_AT=' + (Date.now() + 86400000), 'FAKE_HOLD_MS=60000');
-  // This is a recovered pre-upgrade container without OCR_JOB_NAME.
+  // Recovered pre-upgrade containers lack the runtime job name and generation.
+  assert.equal(native.Config.Env.some(value => value.startsWith('OCR_JOB_STARTED_AT=')), false);
   await save(native);
   const durable = await f.read(name); durable.containerId = native.Id;
   await fs.writeFile(path.join(f.root, 'state/jobs', name + '.json'), JSON.stringify(durable));
@@ -205,11 +221,15 @@ test('credential binding inspects exact active Docker ownership without minting 
   await runner.close();
 });
 
-test('launch-time credentials cannot override the runtime job name', { timeout: 10000 }, async t => {
+test('launch-time credentials cannot override runtime identity, generation or serialization', { timeout: 10000 }, async t => {
   const f = await fixture(t);
-  const runner = f.make({ resolveEnv: async () => ({ ...credentials, OCR_JOB_NAME: 'foreign' }) });
-  await runner.init(); await runner.enqueue(job('ocr-dynamic-name'));
-  assert.equal((await settled(f, 'ocr-dynamic-name')).status, 'failed');
+  for (const [key, name] of [['OCR_JOB_NAME', 'ocr-dynamic-name'], ['OCR_JOB_STARTED_AT', 'ocr-dynamic-start'],
+    ['OCR_PUBLICATION_SERIALIZED', 'ocr-dynamic-serial']]) {
+    const runner = f.make({ resolveEnv: async () => ({ ...credentials, [key]: '1' }) });
+    await runner.init(); await runner.enqueue(job(name));
+    assert.equal((await settled(f, name)).status, 'failed');
+    await runner.close();
+  }
   assert.equal((await f.events()).some(event => event.type === 'create'), false);
 });
 

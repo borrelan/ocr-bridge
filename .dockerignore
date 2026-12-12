@@ -5,6 +5,12 @@
 !src/receiver.mjs
 !src/kubernetes-runner.mjs
 !src/comment-identity.mjs
+!src/review-api.mjs
+!src/review-coverage.mjs
+!src/review-lifecycle.mjs
+!src/github-review-lifecycle.mjs
+!src/review-context.mjs
+!src/review-threads.mjs
 !src/local-runner.mjs
 !src/run-review.sh
 !src/run-command.mjs
