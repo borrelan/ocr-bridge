@@ -35,7 +35,7 @@ The Docker receiver binds loopback unless `OCR_HOST` is explicitly configured.
 cp .env.example .env.local
 chmod 600 .env.local
 # Edit .env.local, including the actual NFS root, image and credential paths.
-docker build -f Dockerfile.job -t gitreview-ocr:1.14.9-local .
+docker build -f Dockerfile.job -t gitreview-ocr:1.14.11-local .
 npm run start:local
 ```
 

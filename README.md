@@ -68,13 +68,13 @@ webhook.
 
 ### 1. Build and publish the images
 
-Published upstream defaults follow the chart version: `ocr-receiver:<chart>` and `ocr-job:<ocr-cli>-bridge<chart>`. This fork's worker pins OCR 1.14.9; build your own images and set both `image.*.repository` and `image.*.tag` rather than assuming the upstream registry contains this fork.
+Published upstream defaults follow the chart version: `ocr-receiver:<chart>` and `ocr-job:<ocr-cli>-bridge<chart>`. This fork's worker pins OCR 1.14.11; build your own images and set both `image.*.repository` and `image.*.tag` rather than assuming the upstream registry contains this fork.
 
 ```bash
 podman build -t ghcr.io/you/ocr-receiver:0.5.1 -f Dockerfile.receiver .
-podman build -t ghcr.io/you/ocr-job:1.14.9-bridge0.5.1 -f Dockerfile.job .
+podman build -t ghcr.io/you/ocr-job:1.14.11-bridge0.5.1 -f Dockerfile.job .
 podman push ghcr.io/you/ocr-receiver:0.5.1
-podman push ghcr.io/you/ocr-job:1.14.9-bridge0.5.1
+podman push ghcr.io/you/ocr-job:1.14.11-bridge0.5.1
 ```
 
 `ocr-job` pins the CLI (`ARG OCR_VERSION`); bump the tag with it. Add
@@ -206,7 +206,7 @@ values above.
 The review and analysis total budgets are independent and opt-in; an explicit
 `0` also means unlimited. Neither changes `OCR_MAX_TOKENS`, the finite per-group
 context ceiling, or the job deadline. Extended presentation does not impose a
-total token cap or select fewer files. OCR 1.14.9 runs file review and analysis
+total token cap or select fewer files. OCR 1.14.11 runs file review and analysis
 in parallel; a partial walkthrough is separate from file-review coverage.
 Its native `--analysis` mode cannot be combined with `--resume`, so removing a
 token cap does not guarantee that a large PR finishes within the job deadline.
@@ -314,7 +314,7 @@ Operator.
 
 | Component | Tested |
 |---|---|
-| OpenCodeReview CLI | 1.14.9 (pinned in `Dockerfile.job`) |
+| OpenCodeReview CLI | 1.14.11 (pinned in `Dockerfile.job`) |
 | git (Job image) | ≥ 2.41, as OCR requires (`node:*-trixie-slim`; the build checks it) |
 | Kubernetes | 1.28+ (`batch/v1` Jobs, `ttlSecondsAfterFinished`) |
 | Gitea | 1.22+ / 28.x |

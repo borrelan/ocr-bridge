@@ -33,7 +33,7 @@ The parent runner owns enabling engine `--analysis` for extended mode unless
 `OCR_ANALYSIS=false`; a poster-only flag can display only analysis already
 present in the result.
 
-In OCR 1.14.9, analysis and file review run in parallel. The runner forwards
+In OCR 1.14.11, analysis and file review run in parallel. The runner forwards
 `OCR_MAX_TOKENS_BUDGET` (review) and `OCR_ANALYSIS_MAX_TOKENS_BUDGET` (analysis)
 only when configured; both native defaults are unlimited, as is explicit `0`.
 The bridge adds no default total cap. These are separate from the finite

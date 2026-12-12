@@ -344,6 +344,20 @@ test('checkpoint gating: only a fully covered run may advance it', () => {
   assert.equal(checkpointFrom({ status: 'skipped' }, env), null);
 });
 
+test('resolve_outdated: unsupported modes perform no GraphQL or credential calls', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('unsupported mode reached GraphQL'));
+  const token = t.mock.fn(async () => 't');
+  for (const mode of ['off', '0', 'no', '', undefined, 'false', 'invalid', 'TRUE', 'REPORT',
+    ' true', 'report ', null, false, true, 0]) {
+    assert.deepEqual(await resolveOutdated({
+      provider: 'github', token, repo: 'o/r', pr: 1,
+      findings: [], botLogin: 'ocr-app[bot]', mode,
+    }), { resolved: 0, wouldResolve: 0, skipped: 0 }, `mode ${String(mode)}`);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(token.mock.callCount(), 0);
+  }
+});
+
 test('resolve_outdated: only the bot\'s own uncovered outdated threads', async () => {
   const bot = 'ocr-app[bot]';
   // GraphQL reports the App's login without the `[bot]` suffix REST uses.
@@ -364,6 +378,7 @@ test('resolve_outdated: only the bot\'s own uncovered outdated threads', async (
     { id: 'covered', isResolved: false, isOutdated: true, comments: { nodes: [comment(bot, 20)] } },
   ];
   const mutations = [];
+  let queries = 0;
   for (const thread of threads) thread.comments.pageInfo = { hasNextPage: false };
   threads.push({
     id: 'unseen-replies', isResolved: false, isOutdated: true,
@@ -379,6 +394,7 @@ test('resolve_outdated: only the bot\'s own uncovered outdated threads', async (
         mutations.push(variables.id);
         return res.end(JSON.stringify({ data: { resolveReviewThread: { thread: { isResolved: true } } } }));
       }
+      queries += 1;
       return res.end(JSON.stringify({
         data: { repository: { pullRequest: { reviewThreads: { nodes: threads } } } },
       }));
@@ -400,12 +416,14 @@ test('resolve_outdated: only the bot\'s own uncovered outdated threads', async (
       { resolved: 0, wouldResolve: 1, skipped: 3 },
     );
     assert.deepEqual(mutations, [], 'report mode mutates nothing');
+    assert.equal(queries, 1, 'report mode queries once');
 
     assert.deepEqual(
       await resolveOutdated({ ...args, mode: 'true' }),
       { resolved: 1, wouldResolve: 0, skipped: 3 },
     );
     assert.deepEqual(mutations, ['stale']);
+    assert.equal(queries, 2, 'true mode queries before the owned mutation');
 
     // Off, Gitea, or an unknown bot login: no GraphQL call at all.
     for (const extra of [{ mode: 'false' }, { mode: 'true', provider: 'gitea' }, { mode: 'true', botLogin: '' }]) {
@@ -415,6 +433,7 @@ test('resolve_outdated: only the bot\'s own uncovered outdated threads', async (
       );
     }
     assert.deepEqual(mutations, ['stale']);
+    assert.equal(queries, 2, 'disabled provider or identity cannot query');
   } finally {
     delete process.env.GITHUB_GRAPHQL_URL;
     server.close();

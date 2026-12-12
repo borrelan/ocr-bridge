@@ -604,7 +604,7 @@ const sameLogin = (a, b) => {
 
 export async function resolveOutdated({ provider, token, repo, pr, findings, botLogin, mode }) {
   const result = { resolved: 0, wouldResolve: 0, skipped: 0 };
-  if (provider !== 'github' || !botLogin || !mode || mode === 'false') return result;
+  if (provider !== 'github' || !botLogin || !['true', 'report'].includes(mode)) return result;
 
   const gql = async (query, variables) => {
     const bearer = typeof token === 'function' ? await token() : token;
