@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync, spawn } from 'node:child_process';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const script = path.join(here, 'run-review.sh');
@@ -39,7 +39,7 @@ const commit = (dir, file, text, message) => {
 };
 
 // A work repo plus a bare origin; `publish` pushes main and a PR head ref.
-const setup = () => {
+const setup = async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-run-'));
   const work = path.join(root, 'work');
   const origin = path.join(root, 'origin.git');
@@ -80,6 +80,40 @@ process.exit(Number(process.env.POSTER_EXIT || 0));
       git(work, 'push', '-q', '-f', 'origin', `${sha}:${ref}`);
     }
   };
+  const portFile = path.join(root, 'api-port');
+  const api = spawn(process.execPath, ['--input-type=module', '-e', `
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+const root = process.argv[1];
+const server = http.createServer((req, res) => {
+  fs.appendFileSync(path.join(root, 'api-requests.log'), req.method + ' ' + req.url + '\\n');
+  res.setHeader('Content-Type', 'application/json');
+  if (req.method !== 'GET' || req.url !== '/repos/o/r/pulls/7') {
+    res.writeHead(404); res.end('{}'); return;
+  }
+  const file = path.join(root, 'pr-state.json');
+  const value = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { state: 'open' };
+  res.writeHead(value.httpStatus || 200); res.end(JSON.stringify(value));
+});
+server.listen(0, '127.0.0.1', () => fs.writeFileSync(path.join(root, 'api-port'), String(server.address().port)));
+`, root], { stdio: 'ignore' });
+  let startupError;
+  api.once('error', error => { startupError = error; });
+  t.after(async () => {
+    if (api.exitCode === null && api.signalCode === null && api.pid) {
+      const exited = new Promise(resolve => api.once('exit', resolve));
+      api.kill('SIGKILL'); await exited;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const readyBy = Date.now() + 3000;
+  while (!fs.existsSync(portFile)) {
+    if (startupError || api.exitCode !== null || api.signalCode !== null || Date.now() >= readyBy)
+      throw new Error('fixture API failed to become ready');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const githubApi = 'http://127.0.0.1:' + fs.readFileSync(portFile, 'utf8');
   const run = (env, args = []) => {
     const result = spawnSync('bash', [script, ...args], {
       env: {
@@ -89,7 +123,7 @@ process.exit(Number(process.env.POSTER_EXIT || 0));
         GIT_CONFIG_COUNT: '1',
         GIT_CONFIG_KEY_0: `url.${origin}.insteadOf`,
         GIT_CONFIG_VALUE_0: 'https://github.com/o/r.git',
-        GIT_TOKEN: 't', REPO: 'o/r', PR_NUMBER: '7',
+        GIT_TOKEN: 't', REPO: 'o/r', PR_NUMBER: '7', GIT_PROVIDER: 'github', GITHUB_API_URL: githubApi,
         OCR_LLM_URL: 'http://llm.invalid/v1', OCR_LLM_MODEL: 'm', OCR_LLM_TOKEN: 'x',
         OCR_TMPDIR: path.join(root, 'tmp'),
         OCR_WORKDIR: path.join(root, 'workspace'),
@@ -110,15 +144,15 @@ process.exit(Number(process.env.POSTER_EXIT || 0));
       posts: read('poster.log').map((line) => JSON.parse(line)),
     };
   };
-  return { root, work, publish, run };
+  return { root, work, publish, run, githubApi };
 };
 
 const reset = (root) => {
   for (const name of ['ocr.log', 'ocr-config.log', 'poster.log']) fs.rmSync(path.join(root, name), { force: true });
 };
 
-test('new native jobs compose historical context before inference and pass the original policy identity', t => {
-  const f = setup(); t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+test('new native jobs compose historical context before inference and pass the original policy identity', async t => {
+  const f = await setup(t);
   fs.mkdirSync(path.join(f.root, 'tmp'));
   const base = commit(f.work, 'base.txt', 'base\n', 'base');
   const head = commit(f.work, 'src/a.rs', 'fn a() {}\n', 'change');
@@ -138,8 +172,8 @@ test('new native jobs compose historical context before inference and pass the o
   assert.equal(failed.posts[1].result.status, 'failed');
 });
 
-test('the job deadline publishes the native partial result and never starts a fallback', t => {
-  const f = setup(); t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+test('the job deadline publishes the native partial result and never starts a fallback', async t => {
+  const f = await setup(t);
   fs.mkdirSync(path.join(f.root, 'tmp'));
   const base = commit(f.work, 'base.txt', 'base\n', 'base');
   const head = commit(f.work, 'src/a.rs', 'fn a() {}\n', 'change');
@@ -161,8 +195,8 @@ setInterval(()=>{},1000);
   assert.equal(r.posts[0].result.manifest.coverage.failed.length, 1);
 });
 
-test('a failed preparation posts a finite failure instead of disappearing', t => {
-  const f = setup(); t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+test('a failed preparation posts a finite failure instead of disappearing', async t => {
+  const f = await setup(t);
   fs.mkdirSync(path.join(f.root, 'tmp'));
   const base = commit(f.work, 'base.txt', 'base\n', 'base');
   f.publish({ 'refs/heads/main': base });
@@ -172,8 +206,8 @@ test('a failed preparation posts a finite failure instead of disappearing', t =>
   assert.equal(r.posts[0].result.warnings[0].code, 'review_preparation_failed');
 });
 
-test('a preparation command-substitution failure publishes once from the owning shell', t => {
-  const f = setup(); t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+test('a preparation command-substitution failure publishes once from the owning shell', async t => {
+  const f = await setup(t);
   fs.mkdirSync(path.join(f.root, 'tmp'));
   const base = commit(f.work, 'base.txt', 'base\n', 'base');
   const head = commit(f.work, 'src/a.rs', 'fn a() {}\n', 'change');
@@ -185,9 +219,8 @@ test('a preparation command-substitution failure publishes once from the owning 
   assert.equal(r.posts[0].result.warnings[0].code, 'review_preparation_failed');
 });
 
-test('extended reporting is explicit and native keeps the original analysis workload', (t) => {
-  const { root, work, publish, run } = setup();
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+test('extended reporting is explicit and native keeps the original analysis workload', async (t) => {
+  const { root, work, publish, run } = await setup(t);
   fs.mkdirSync(path.join(root, 'tmp'));
   const base = commit(work, 'base.txt', 'base\n', 'base');
   const head = commit(work, 'src/a.rs', 'fn a() {}\n', 'change');
@@ -216,9 +249,8 @@ test('extended reporting is explicit and native keeps the original analysis work
   assert.deepEqual(result.posts, []);
 });
 
-test('large review budgets are opt-in and independent of the per-group context ceiling', (t) => {
-  const { root, work, publish, run } = setup();
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+test('large review budgets are opt-in and independent of the per-group context ceiling', async (t) => {
+  const { root, work, publish, run } = await setup(t);
   fs.mkdirSync(path.join(root, 'tmp'));
   const base = commit(work, 'base.txt', 'base\n', 'base');
   const head = commit(work, 'src/a.rs', 'fn a() {}\n', 'change');
@@ -247,8 +279,8 @@ test('large review budgets are opt-in and independent of the per-group context c
   }
 });
 
-test('a rebase onto a newer base with the same patch carries the review forward', () => {
-  const { root, work, publish, run } = setup();
+test('a rebase onto a newer base with the same patch carries the review forward', async t => {
+  const { root, work, publish, run } = await setup(t);
   fs.mkdirSync(path.join(root, 'tmp'));
   const m1 = commit(work, 'base.txt', 'one\n', 'base');
   git(work, 'checkout', '-q', '-b', 'pr');
@@ -290,8 +322,8 @@ test('a rebase onto a newer base with the same patch carries the review forward'
   assert.equal(fallback.reviews.length, 1);
 });
 
-test('a changed patch is reviewed, incrementally when the base did not move', () => {
-  const { root, work, publish, run } = setup();
+test('a changed patch is reviewed, incrementally when the base did not move', async t => {
+  const { root, work, publish, run } = await setup(t);
   fs.mkdirSync(path.join(root, 'tmp'));
   const m1 = commit(work, 'base.txt', 'one\n', 'base');
   git(work, 'checkout', '-q', '-b', 'pr');
@@ -307,8 +339,8 @@ test('a changed patch is reviewed, incrementally when the base did not move', ()
   assert.equal(result.posts[0].argv[0].endsWith('result.json'), true);
 });
 
-test('a stacked PR retargeted onto main after its lower PR squash-merged is carried', () => {
-  const { root, work, publish, run } = setup();
+test('a stacked PR retargeted onto main after its lower PR squash-merged is carried', async t => {
+  const { root, work, publish, run } = await setup(t);
   fs.mkdirSync(path.join(root, 'tmp'));
   const m1 = commit(work, 'base.txt', 'one\n', 'base');
   git(work, 'checkout', '-q', '-b', 'lower');
@@ -333,8 +365,8 @@ test('a stacked PR retargeted onto main after its lower PR squash-merged is carr
   assert.equal(result.posts[0].base, m2);
 });
 
-test('severity rubric is appended to every rule and a trailing catch-all', () => {
-  const { root, work, publish, run } = setup();
+test('severity rubric is appended to every rule and a trailing catch-all', async t => {
+  const { root, work, publish, run } = await setup(t);
   fs.mkdirSync(path.join(root, 'tmp'));
   write(work, '.opencodereview/rule.json', JSON.stringify({
     rules: [{ path: '**/.claude/**', rule: 'Generated directory.' }],
@@ -390,4 +422,39 @@ test('git wrapper retries an uncompilable PCRE grep as a fixed string', () => {
     cwd: root, env: { ...process.env, ...gitEnv, OCR_REAL_GIT: REAL_GIT }, encoding: 'utf8',
   });
   assert.equal(other.stdout.trim(), head);
+});
+
+
+test('worker rechecks an admitted open PR and refuses a queued closed PR before all work', async t => {
+  const f = await setup(t);
+  const admitted = spawnSync(process.execPath, [path.join(here, 'review-api.mjs'), '--check-open'], {
+    env: { ...process.env, GIT_TOKEN: 't', GIT_PROVIDER: 'github', REPO: 'o/r', PR_NUMBER: '7', GITHUB_API_URL: f.githubApi },
+    encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(admitted.status, 0, admitted.stderr);
+  fs.writeFileSync(path.join(f.root, 'pr-state.json'), JSON.stringify({ state: 'closed', merged: false }));
+  const result = f.run({ BASE_REF: 'main', HEAD_SHA: 'a'.repeat(40) });
+  assert.equal(result.status, 3, result.stderr);
+  assert.deepEqual(result.reviews, []); assert.deepEqual(result.configs, []); assert.deepEqual(result.posts, []);
+  assert.equal(fs.existsSync(path.join(f.root, 'workspace')), false);
+  assert.equal(fs.existsSync(path.join(f.root, 'tmp')), false);
+  assert.equal(fs.readFileSync(path.join(f.root, 'api-requests.log'), 'utf8').trim().split('\n').length, 2);
+});
+
+test('merged PR worker exits canceled without OCR configuration or publication', async t => {
+  const f = await setup(t);
+  fs.writeFileSync(path.join(f.root, 'pr-state.json'), JSON.stringify({ state: 'closed', merged: true }));
+  const result = f.run({ BASE_REF: 'main', HEAD_SHA: 'a'.repeat(40) });
+  assert.equal(result.status, 3, result.stderr);
+  assert.deepEqual(result.reviews, []); assert.deepEqual(result.configs, []); assert.deepEqual(result.posts, []);
+});
+
+test('unknown or unavailable current PR state fails closed before OCR or publication', async t => {
+  const f = await setup(t);
+  for (const state of [{ state: 'unknown' }, { httpStatus: 503 }]) {
+    fs.writeFileSync(path.join(f.root, 'pr-state.json'), JSON.stringify(state));
+    const result = f.run({ BASE_REF: 'main', HEAD_SHA: 'a'.repeat(40) });
+    assert.equal(result.status, 1, result.stderr);
+    assert.deepEqual(result.reviews, []); assert.deepEqual(result.configs, []); assert.deepEqual(result.posts, []);
+  }
 });

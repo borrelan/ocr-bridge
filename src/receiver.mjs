@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { KubernetesRunner, buildKubernetesJob, kubernetesJobName } from './kubernetes-runner.mjs';
 import { ownedGithubComment } from './comment-identity.mjs';
+import { providerPullRequestState } from './review-api.mjs';
 
 const DEFAULT_COMMANDS = ['/review', '/ocr', '/open-code-review'];
 const DEFAULT_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
@@ -238,6 +239,28 @@ export async function providerFetch(cfg, provider, token, path, opts = {}) {
   return res.status === 204 ? null : res.json();
 }
 
+/** Current provider authority, shared by close admission and launch/recovery. */
+export async function pullRequestState({ provider, repo, pr }, cfg = config(), token) {
+  if (!['github', 'gitea'].includes(provider) || !repositoryAllowed(repo, cfg)
+    || !Number.isSafeInteger(pr) || pr < 1) {
+    throw Object.assign(new Error('Invalid pull request identity'), { code: 'invalid_pr_identity' });
+  }
+  try {
+    token ||= provider === 'gitea' ? cfg.giteaToken : await installationToken(repo, cfg);
+    return await providerPullRequestState(provider === 'gitea' ? cfg.giteaApiUrl : cfg.gh, provider, token, repo, pr);
+  } catch (cause) {
+    throw Object.assign(new Error('Pull request state unavailable', { cause }), { code: 'pr_state_unavailable' });
+  }
+}
+
+export async function checkJobOpen(job, cfg = config(), token) {
+  const providers = job.env.filter(item => item.name === 'GIT_PROVIDER');
+  const provider = providers.length === 0 ? 'github' : providers.length === 1 ? providers[0].value : undefined;
+  if (await pullRequestState({ provider, repo: job.repo, pr: job.pr }, cfg, token) === 'closed') {
+    throw Object.assign(new Error('Pull request closed'), { code: 'pr_closed' });
+  }
+}
+
 // Gitea has no author_association. Treat the repo owner and anyone with write
 // access as trusted, mirroring the GitHub OWNER/MEMBER/COLLABORATOR list.
 export async function giteaCanReview(cfg, repo, login) {
@@ -322,7 +345,7 @@ export function buildReviewJob({
     env.push({ name: 'GITEA_API_URL', value: cfg.giteaApiUrl });
     if (cfg.giteaWebUrl) env.push({ name: 'GITEA_WEB_URL', value: cfg.giteaWebUrl });
     if (cfg.giteaBotLogin) env.push({ name: 'GITEA_BOT_LOGIN', value: cfg.giteaBotLogin });
-  }
+  } else if (cfg.gh) env.push({ name: 'GITHUB_API_URL', value: cfg.gh });
   if (process.env.OCR_LLM_TIMEOUT) {
     env.push({ name: 'OCR_LLM_TIMEOUT', value: process.env.OCR_LLM_TIMEOUT });
   }
@@ -505,13 +528,20 @@ async function handle(provider, event, payload, runner) {
   // is `synchronized`; GitHub folds it into `pull_request`/`synchronize`.
   const pullEvent = event === 'pull_request' || event === 'pull_request_sync';
   if (pullEvent) {
+    const pr = payload.number ?? payload.pull_request?.number;
+    if (!Number.isSafeInteger(pr) || pr < 1) return;
+    if (payload.action === 'closed') {
+      // Delayed close deliveries must not cancel a subsequently reopened PR.
+      const identity = { provider, repo, pr };
+      const result = await runner.cancelPR(identity, async () => await pullRequestState(identity, cfg) === 'closed');
+      log('closed pull request reviews cancelled', provider, repo, pr, result.cancelled);
+      return;
+    }
     const actions = isGitea
       ? ['opened', 'synchronized', 'reopened']
       : ['opened', 'synchronize', 'reopened', 'ready_for_review'];
     if (!actions.includes(payload.action)) return;
     if (payload.pull_request?.draft) return;
-    const pr = payload.number ?? payload.pull_request?.number;
-    if (!pr) return;
     // Resolve credentials and the latest completed checkpoint only when the job starts.
     await createJob({
       provider,
@@ -740,6 +770,7 @@ async function resolveJobEnv(job) {
   const cfg = config();
   const provider = job.env.find((item) => item.name === 'GIT_PROVIDER')?.value;
   const token = provider === 'gitea' ? cfg.giteaToken : await installationToken(job.repo, cfg);
+  await checkJobOpen(job, cfg, token);
   const env = { GIT_TOKEN: token };
   if (provider === 'gitea' && !cfg.giteaBotLogin) {
     const account = await providerFetch(cfg, provider, token, '/user');
@@ -769,6 +800,7 @@ export async function createRunner(cfg = config()) {
     deadlineSeconds: cfg.deadlineSeconds,
     uid: Number(process.env.OCR_WORKER_UID || 1000), gid: Number(process.env.OCR_WORKER_GID || 1000),
     resolveEnv: resolveJobEnv,
+    checkJob: job => checkJobOpen(job),
   });
 }
 

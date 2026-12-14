@@ -86,6 +86,8 @@ if (command === 'create') {
       const timer = setTimeout(finish, Number(env.FAKE_HOLD_MS || 40));
     }
   } else if (command === 'stop' || command === 'kill') {
+    const stateFile = path.join(root, '..', 'nfs/state/jobs', c.Config.Labels['ocr-bridge.job'] + '.json');
+    event('termination-intent', { cancelReason: JSON.parse(fs.readFileSync(stateFile)).cancelReason });
     if (!(command === 'stop' && env.FAKE_IGNORE_STOP === '1')) {
       c.State = { Running: false, Status: 'exited', ExitCode: command === 'stop' ? 143 : 137 }; write(file, c);
     }
@@ -621,4 +623,220 @@ test('foreign container at the expected name is never stopped, removed or treate
   const runner = f.make(); await runner.init();
   const result = await settled(f, 'ocr-foreign'); assert.equal(result.status, 'ambiguous');
   assert.ok(!(await f.events()).some(e => ['stop', 'kill', 'rm'].includes(e.type)));
+});
+
+const prClosed = () => Object.assign(new Error('closed'), { code: 'pr_closed' });
+
+test('cancelPR matches provider/repo/positive PR exactly, revokes credentials and is idempotent', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  await runner.enqueue(job('ocr-close-running', { env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  await runner.enqueue(job('ocr-close-queued', { head: 'b'.repeat(40) }));
+  await runner.enqueue(job('ocr-other-repo', { repo: 'other/repo' }));
+  await runner.enqueue(job('ocr-other-pr', { pr: 8 }));
+  await runner.enqueue(job('ocr-other-provider', { head: 'c'.repeat(40), env: [{ name: 'GIT_PROVIDER', value: 'gitea' }] }));
+  assert.deepEqual(await runner.cancelPR({ provider: 'github', repo: 'OWNER/REPO', pr: 7 }), { cancelled: 2 });
+  for (const name of ['ocr-close-running', 'ocr-close-queued']) {
+    const record = await settled(f, name); assert.equal(record.status, 'failed');
+    assert.equal(record.reason, 'pr_closed'); assert.equal(record.cancelReason, 'pr_closed');
+    assert.equal(await runner.credentialBinding(name), null);
+  }
+  assert.ok((await f.events()).filter(e => e.type === 'termination-intent').every(e => e.cancelReason === 'pr_closed'));
+  assert.deepEqual(await runner.cancelPR({ provider: 'github', repo: 'owner/repo', pr: 7 }), { cancelled: 0 });
+  for (const name of ['ocr-other-repo', 'ocr-other-pr', 'ocr-other-provider']) assert.equal((await settled(f, name)).status, 'succeeded');
+  assert.equal((await f.events()).filter(e => e.type === 'create' && e.args.includes('ocrjob-ocr-close-queued')).length, 0);
+  assert.equal((await runner.enqueue(job('ocr-close-running'))).created, false);
+  for (const input of [{ provider: 'bad', repo: 'owner/repo', pr: 7 }, { provider: 'github', repo: 'bad', pr: 7 },
+    { provider: 'github', repo: 'owner/repo', pr: '7' }, { provider: 'github', repo: 'owner/repo', pr: 0 }, null]) {
+    await assert.rejects(runner.cancelPR(input), { code: 'invalid_pr' });
+  }
+});
+
+test('cancelPR during credentials settles before resolver returns and never resurrects the job', { timeout: 10000 }, async t => {
+  let release, entered; const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const f = await fixture(t); const runner = f.make({ resolveEnv: async () => { entered(); await gate; return credentials; } });
+  await runner.init(); await runner.enqueue(job('ocr-credential-cancel')); await started;
+  try {
+    assert.deepEqual(await runner.cancelPR({ provider: 'github', repo: 'owner/repo', pr: 7 }), { cancelled: 1 });
+    assert.equal((await f.read('ocr-credential-cancel')).reason, 'pr_closed');
+  } finally { release(); }
+  await delay(30);
+  assert.equal((await f.read('ocr-credential-cancel')).status, 'failed');
+  assert.equal((await f.events()).length, 0);
+});
+
+test('cancelPR while create is in progress inspects and removes without starting', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  await runner.enqueue(job('ocr-create-cancel', { env: [{ name: 'FAKE_CREATE_HOLD_MS', value: '150' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'create'));
+  const cancelled = runner.cancelPR({ provider: 'github', repo: 'owner/repo', pr: 7 });
+  await until(async () => (await f.read('ocr-create-cancel')).cancelReason === 'pr_closed');
+  assert.equal(await runner.credentialBinding('ocr-create-cancel'), null);
+  await cancelled;
+  assert.equal((await settled(f, 'ocr-create-cancel')).reason, 'pr_closed');
+  assert.equal((await f.events()).some(e => e.type === 'start'), false);
+  assert.equal((await f.events()).filter(e => e.type === 'rm').length, 1);
+});
+
+test('checkJob closed preflight persists cancellation without credentials or Docker', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make({ checkJob: async () => { throw prClosed(); }, resolveEnv: () => assert.fail('closed PR credentials') });
+  await runner.init(); await runner.enqueue(job('ocr-already-closed'));
+  assert.equal((await settled(f, 'ocr-already-closed')).reason, 'pr_closed');
+  assert.equal((await f.read('ocr-already-closed')).cancelReason, 'pr_closed');
+  assert.deepEqual(await f.events(), []);
+});
+
+test('recovery memoizes PR evidence, saves closure before owned cleanup and never launches queued markers', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const initial = f.make(); await initial.init(); await initial.close();
+  await seed(f, 'ocr-recover-closed', { running: true });
+  await fs.writeFile(path.join(f.root, 'state/jobs/ocr-marked-queue.json'), JSON.stringify({ version: 1,
+    job: job('ocr-marked-queue'), status: 'queued', createdAt: new Date().toISOString() }));
+  let checks = 0;
+  const runner = f.make({ checkJob: async () => { checks++; throw prClosed(); } });
+  await runner.init();
+  for (const name of ['ocr-recover-closed', 'ocr-marked-queue']) assert.equal((await settled(f, name)).reason, 'pr_closed');
+  assert.equal(checks, 1);
+  assert.equal((await f.events()).some(e => ['create', 'start', 'attach'].includes(e.type)), false);
+  await runner.close();
+  const next = f.make({ checkJob: () => assert.fail('settled closure must not replay') }); await next.init();
+});
+
+test('persisted cancellation recovery keeps foreign ownership ambiguous and queued cleanup inspect-free', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const initial = f.make(); await initial.init(); await initial.close();
+  await seed(f, 'ocr-foreign-closed', { running: true, foreign: true });
+  const record = await f.read('ocr-foreign-closed'); record.cancelReason = 'pr_closed';
+  await fs.writeFile(path.join(f.root, 'state/jobs/ocr-foreign-closed.json'), JSON.stringify(record));
+  await fs.writeFile(path.join(f.root, 'state/jobs/ocr-queued-closed.json'), JSON.stringify({ version: 1,
+    job: job('ocr-queued-closed'), status: 'queued', cancelReason: 'pr_closed', createdAt: new Date().toISOString() }));
+  const runner = f.make({ checkJob: () => assert.fail('persisted closure must not query again') }); await runner.init();
+  assert.equal((await settled(f, 'ocr-foreign-closed')).status, 'ambiguous');
+  assert.equal((await settled(f, 'ocr-queued-closed')).reason, 'pr_closed');
+  assert.equal((await f.events()).some(e => ['stop', 'kill', 'rm', 'create', 'start'].includes(e.type)), false);
+  assert.ok((await f.events()).filter(e => e.type === 'inspect').every(e => e.args.at(-1) !== 'ocrjob-ocr-queued-closed'));
+});
+
+test('unknown recovery preflight releases flock and never signals existing open container', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const initial = f.make(); await initial.init(); await initial.close();
+  await seed(f, 'ocr-open-recovery', { running: true });
+  const refused = f.make({ checkJob: async () => { throw new Error('provider unavailable private details'); } });
+  await assert.rejects(refused.init(), { code: 'job_preflight_failed' });
+  assert.deepEqual(await f.events(), []);
+  const open = f.make({ checkJob: async () => {} }); await open.init();
+  assert.equal((await settled(f, 'ocr-open-recovery')).status, 'succeeded');
+  assert.equal((await f.events()).some(e => ['create', 'start', 'stop', 'kill'].includes(e.type)), false);
+});
+
+test('unknown queued preflight fails closed without Docker', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make({ checkJob: async () => { throw new Error('unknown provider state'); } });
+  await runner.init(); await runner.enqueue(job('ocr-unknown-preflight'));
+  assert.equal((await settled(f, 'ocr-unknown-preflight')).reason, 'launch_preflight_failed');
+  assert.deepEqual(await f.events(), []);
+});
+
+
+test('persisted cancellation recovers exact owned running cleanup without replay', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const initial = f.make(); await initial.init(); await initial.close();
+  await seed(f, 'ocr-owned-marked', { running: true });
+  const record = await f.read('ocr-owned-marked'); record.cancelReason = 'pr_closed';
+  await fs.writeFile(path.join(f.root, 'state/jobs/ocr-owned-marked.json'), JSON.stringify(record));
+  const runner = f.make({ checkJob: () => assert.fail('retained cancellation needs no fresh provider evidence') });
+  await runner.init();
+  assert.equal((await settled(f, 'ocr-owned-marked')).reason, 'pr_closed');
+  const events = await f.events();
+  assert.equal(events.filter(e => e.type === 'stop').length, 1);
+  assert.equal(events.filter(e => e.type === 'rm').length, 1);
+  assert.equal(events.some(e => ['create', 'start', 'attach'].includes(e.type)), false);
+  assert.ok(events.filter(e => e.type === 'termination-intent').every(e => e.cancelReason === 'pr_closed'));
+});
+
+test('cancellation accepted after exit zero cannot be overwritten by successful finalization', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  let entered, release;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const original = runner._logger.bind(runner);
+  runner._logger = async (...args) => {
+    const logger = await original(...args);
+    return { ...logger, close: async () => { entered(); await gate; await logger.close(); } };
+  };
+  await runner.enqueue(job('ocr-finish-race')); await waiting;
+  const cancellation = runner.cancelPR({ provider: 'github', repo: 'owner/repo', pr: 7 });
+  try { await until(async () => (await f.read('ocr-finish-race')).cancelReason === 'pr_closed'); }
+  finally { release(); }
+  await cancellation;
+  const result = await settled(f, 'ocr-finish-race');
+  assert.equal(result.exitCode, 0); assert.equal(result.status, 'failed'); assert.equal(result.reason, 'pr_closed');
+});
+
+
+test('queued closed PR settles without a worker slot while unrelated open work remains running', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make({ maxRunning: 1, maxQueued: 1 }); await runner.init();
+  await runner.enqueue(job('ocr-open-slot', { pr: 12, env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  await runner.enqueue(job('ocr-close-no-slot'));
+  assert.deepEqual(await runner.cancelPR({ provider: 'github', repo: 'owner/repo', pr: 7 }), { cancelled: 1 });
+  assert.equal((await f.read('ocr-close-no-slot')).reason, 'pr_closed');
+  assert.equal((await f.read('ocr-close-no-slot')).status, 'failed');
+  assert.equal((await f.read('ocr-open-slot')).status, 'running');
+  assert.equal(runner.workers.size, 1); assert.equal(runner.workers.has('ocr-close-no-slot'), false);
+  assert.equal((await f.events()).some(e => e.type === 'create' && e.args.includes('ocrjob-ocr-close-no-slot')), false);
+  await runner.enqueue(job('ocr-next-queue', { pr: 9 }));
+});
+
+test('startup closes queued PR without consuming the recovered open container slot', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const initial = f.make(); await initial.init(); await initial.close();
+  await seed(f, 'ocr-root-open', { running: true });
+  const active = await f.read('ocr-root-open'); active.job.pr = 12;
+  await fs.writeFile(path.join(f.root, 'state/jobs/ocr-root-open.json'), JSON.stringify(active));
+  const containerFile = path.join(f.daemon, 'ocrjob-ocr-root-open.container');
+  const container = JSON.parse(await fs.readFile(containerFile)); container.Config.Env.push('FAKE_HOLD_MS=60000');
+  await fs.writeFile(containerFile, JSON.stringify(container));
+  await fs.writeFile(path.join(f.root, 'state/jobs/ocr-start-closed.json'), JSON.stringify({ version: 1,
+    job: job('ocr-start-closed'), status: 'queued', createdAt: new Date().toISOString() }));
+  const runner = f.make({ maxRunning: 1, maxQueued: 1, checkJob: async task => { if (task.pr === 7) throw prClosed(); } });
+  await runner.init();
+  assert.equal((await f.read('ocr-start-closed')).status, 'failed');
+  assert.equal((await f.read('ocr-start-closed')).reason, 'pr_closed');
+  assert.equal((await f.read('ocr-root-open')).status, 'running');
+  assert.equal(runner.workers.size, 1); assert.equal(runner.workers.has('ocr-start-closed'), false);
+  assert.equal((await f.events()).some(e => ['create', 'start', 'stop', 'kill'].includes(e.type)), false);
+});
+
+test('cancelPR confirms current authority only after acquiring the serial owner', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  await runner.enqueue(job('ocr-authority-open', { pr: 12, env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  await runner.enqueue(job('ocr-authority-target'));
+  const before = await f.read('ocr-authority-target');
+  let release, entered, closed = true, checks = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const enteredGate = new Promise(resolve => { entered = resolve; });
+  const held = runner._exclusive(async () => { entered(); await gate; }); await enteredGate;
+  const cancellation = runner.cancelPR({ provider: 'github', repo: 'owner/repo', pr: 7 }, async () => { checks++; return closed; });
+  try { await delay(10); assert.equal(checks, 0); closed = false; }
+  finally { release(); }
+  await held;
+  assert.deepEqual(await cancellation, { cancelled: 0 }); assert.equal(checks, 1);
+  assert.deepEqual(await f.read('ocr-authority-target'), before);
+  assert.equal((await f.read('ocr-authority-open')).status, 'running');
+  assert.equal((await f.events()).some(e => ['stop', 'kill', 'rm'].includes(e.type)), false);
+});
+
+test('unknown cancellation authority rejects without mutations and false never unmarks retained cancellation', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  await runner.enqueue(job('ocr-authority-holder', { pr: 12, env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  await runner.enqueue(job('ocr-authority-unknown'));
+  const identity = { provider: 'github', repo: 'owner/repo', pr: 7 };
+  const before = await f.read('ocr-authority-unknown');
+  const unavailable = Object.assign(new Error('authority unavailable'), { code: 'provider_unavailable' });
+  await assert.rejects(runner.cancelPR(identity, async () => { throw unavailable; }), error => error === unavailable);
+  assert.deepEqual(await f.read('ocr-authority-unknown'), before);
+  for (const invalid of [null, true, 'closed']) await assert.rejects(runner.cancelPR(identity, invalid), { code: 'invalid_confirmation' });
+  assert.deepEqual(await runner.cancelPR(identity, async () => true), { cancelled: 1 });
+  const cancelled = await f.read('ocr-authority-unknown');
+  assert.deepEqual(await runner.cancelPR(identity, async () => false), { cancelled: 0 });
+  assert.deepEqual(await f.read('ocr-authority-unknown'), cancelled);
+  assert.equal(cancelled.cancelReason, 'pr_closed');
 });

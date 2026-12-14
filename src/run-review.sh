@@ -33,6 +33,8 @@ esac
 : "${GIT_TOKEN:?}" "${REPO:?}" "${PR_NUMBER:?}" "${BASE_REF:?}" "${HEAD_SHA:?}"
 : "${OCR_LLM_URL:?}" "${OCR_LLM_MODEL:?}" "${OCR_LLM_TOKEN:?}"
 
+node "$(dirname "${BASH_SOURCE[0]}")/review-api.mjs" --check-open
+
 # Scratch paths. The defaults are the Job's; the overrides exist for
 # run-review.test.mjs, which runs this script against a local origin.
 TMPD="${OCR_TMPDIR:-/tmp}"

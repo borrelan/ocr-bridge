@@ -507,7 +507,7 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
       return json(200, { permission, role_name: permission });
     }
     if (req.url.includes('/pulls/9')) {
-      return json(200, { number: 9, title: 'fix: gitea hook', base: { ref: 'main' }, head: { sha: 'beef1234'.padEnd(40, '0') }, body: 'Closes #8' });
+      return json(200, { number: 9, state: 'open', title: 'fix: gitea hook', base: { ref: 'main' }, head: { sha: 'beef1234'.padEnd(40, '0') }, body: 'Closes #8' });
     }
     return json(404, { message: 'not found' });
   });

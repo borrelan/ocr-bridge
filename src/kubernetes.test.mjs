@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { KubernetesRunner, buildKubernetesJob, kubernetesJobName } from './kubernetes-runner.mjs';
 import {
   verifySignature,
   verifyGiteaSignature,
@@ -20,6 +21,183 @@ import {
   createServer,
   parseGithubApp,
 } from './receiver.mjs';
+
+const target = { provider: 'github', repo: 'Owner/Repo', pr: 7 };
+const cancellationInput = () => ({ ...target, head: 'abcdef1234567', env: [
+  { name: 'REPO', value: target.repo }, { name: 'PR_NUMBER', value: String(target.pr) },
+  { name: 'GIT_PROVIDER', value: target.provider },
+] });
+function cancellableJob() {
+  const input = cancellationInput();
+  const job = buildKubernetesJob({ ...input, name: kubernetesJobName(input.repo, input.pr, input.head) },
+    { namespace: 'ocr', jobImage: 'fixture' });
+  Object.assign(job.metadata, { uid: 'original-uid', resourceVersion: '42' });
+  return job;
+}
+
+test('Kubernetes cancelPR checks exact ownership, paginates, and fences native deletion', async () => {
+  const runner = new KubernetesRunner({ namespace: 'ocr' }, async () => ({}));
+  const first = cancellableJob(), second = cancellableJob();
+  second.metadata.name += '-manual'; second.metadata.uid = 'second-uid';
+  const requests = [];
+  runner.request = async (suffix, options = {}) => {
+    requests.push({ suffix, ...options });
+    if (options.method === 'DELETE') return {};
+    const query = new URLSearchParams(suffix.slice(1));
+    assert.equal(query.get('labelSelector'), 'app.kubernetes.io/name=ocr-job,ocr/repo=owner-repo,ocr/pr=7');
+    return query.has('continue') ? { items: [second], metadata: {} }
+      : { items: [first], metadata: { continue: 'next/+ token' } };
+  };
+  assert.deepEqual(await runner.cancelPR({ ...target, repo: 'owner/repo' }), { cancelled: 2 });
+  const deletes = requests.filter(r => r.method === 'DELETE');
+  assert.equal(deletes.length, 2);
+  assert.deepEqual(JSON.parse(deletes[0].body), { propagationPolicy: 'Foreground',
+    preconditions: { uid: 'original-uid', resourceVersion: '42' } });
+  assert.equal(new URLSearchParams(requests.filter(r => !r.method)[1].suffix.slice(1)).get('continue'), 'next/+ token');
+});
+
+test('Kubernetes cancelPR skips untrusted labels, collisions, ambiguous env, and terminal Jobs', async () => {
+  const mutations = [
+    j => { j.metadata.namespace = 'foreign'; }, j => { j.metadata.name = 'foreign-job'; },
+    j => { j.metadata.labels['app.kubernetes.io/name'] = 'foreign'; },
+    j => { j.metadata.labels['ocr/repo'] = 'foreign'; }, j => { j.metadata.labels['ocr/pr'] = '8'; },
+    j => { j.metadata.deletionTimestamp = new Date().toISOString(); },
+    j => { j.status = { succeeded: 1 }; }, j => { j.status = { failed: 1 }; },
+    j => { j.status = { conditions: [{ type: 'Complete', status: 'True' }] }; },
+    j => { delete j.metadata.uid; }, j => { delete j.metadata.resourceVersion; },
+    j => { j.spec.template.spec.containers.push({ name: 'sidecar' }); },
+    j => { j.spec.template.spec.containers[0].name = 'foreign'; },
+    j => { j.spec.template.spec.containers[0].env.find(e => e.name === 'REPO').value = 'Owner_Repo/Collision'; },
+    j => { j.spec.template.spec.containers[0].env.find(e => e.name === 'PR_NUMBER').value = '07'; },
+    j => { j.spec.template.spec.containers[0].env.find(e => e.name === 'GIT_PROVIDER').value = 'gitea'; },
+    ...['REPO', 'PR_NUMBER', 'GIT_PROVIDER'].map(name => j => {
+      j.spec.template.spec.containers[0].env.push({ name, value: 'duplicate' });
+    }),
+    j => { j.spec.template.spec.containers[0].env[0].valueFrom = { secretKeyRef: { name: 'foreign' } }; },
+  ];
+  const items = mutations.map(mutate => { const j = cancellableJob(); mutate(j); return j; });
+  const runner = new KubernetesRunner({ namespace: 'ocr' });
+  runner.request = async (_, options = {}) => {
+    assert.notEqual(options.method, 'DELETE'); return { items, metadata: {} };
+  };
+  assert.deepEqual(await runner.cancelPR(target), { cancelled: 0 });
+  for (const input of [{ ...target, provider: 'unknown' }, { ...target, repo: '../escape' },
+    { ...target, pr: 0 }, { ...target, pr: Number.MAX_SAFE_INTEGER + 1 }, { ...target, pr: '7' }, null, undefined]) {
+    await assert.rejects(runner.cancelPR(input), { code: 'invalid_pr_target' });
+  }
+});
+
+test('Kubernetes DELETE 404 is idempotent; conflict fences a replacement without retry', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-kube-cancel-'));
+  const tokenPath = path.join(dir, 'token'); fs.writeFileSync(tokenPath, 'fixture-token');
+  let code = 404, deletes = 0;
+  const server = http.createServer(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'DELETE') {
+      deletes++;
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { propagationPolicy: 'Foreground',
+        preconditions: { uid: 'original-uid', resourceVersion: '42' } });
+      res.writeHead(code); res.end('{}');
+    } else res.end(JSON.stringify({ items: [cancellableJob()], metadata: {} }));
+  });
+  t.after(() => { server.close(); server.closeAllConnections(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const runner = new KubernetesRunner({ namespace: 'ocr', kubernetesTokenPath: tokenPath,
+    k8s: `http://127.0.0.1:${server.address().port}` });
+  assert.deepEqual(await runner.cancelPR(target), { cancelled: 0 });
+  assert.deepEqual(await runner.cancelPR(target), { cancelled: 0 });
+  code = 409;
+  await assert.rejects(runner.cancelPR(target), { status: 409 });
+  assert.equal(deletes, 3, 'conflict must not trigger an unfenced retry');
+  code = 404;
+  assert.deepEqual(await runner.cancelPR(target), { cancelled: 0 }, 'failed operation must not poison later cancellation');
+});
+
+test('Kubernetes refuses malformed lists and repeated continuation tokens', async () => {
+  const runner = new KubernetesRunner({ namespace: 'ocr' });
+  for (const page of [null, {}, { items: [] , metadata: { continue: 12 } }]) {
+    runner.request = async () => page;
+    await assert.rejects(runner.cancelPR(target), { code: 'kubernetes_list_invalid' });
+  }
+  let requests = 0;
+  runner.request = async () => { requests++; return { items: [], metadata: { continue: 'repeated' } }; };
+  await assert.rejects(runner.cancelPR(target), { code: 'kubernetes_list_invalid' });
+  assert.equal(requests, 2);
+});
+
+test('Kubernetes serializes same-PR enqueue/cancel and closed preflight never POSTs', async () => {
+  let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const calls = [];
+  const runner = new KubernetesRunner({ namespace: 'ocr' }, async () => { entered(); await gate; return {}; });
+  runner.request = async (_, options = {}) => {
+    calls.push(options.method || 'GET');
+    return options.method === 'POST' ? {} : { items: [], metadata: {} };
+  };
+  const enqueue = runner.enqueue(cancellationInput()); await started;
+  const cancel = runner.cancelPR({ ...target, repo: 'owner/repo' });
+  await Promise.resolve(); assert.deepEqual(calls, []);
+  release(); await enqueue; await cancel;
+  assert.deepEqual(calls, ['POST', 'GET']);
+  runner.resolveEnv = async () => { throw Object.assign(new Error('closed'), { code: 'pr_closed' }); };
+  const closed = await runner.enqueue(cancellationInput());
+  assert.deepEqual(closed, { created: false, name: kubernetesJobName(target.repo, target.pr, 'abcdef1234567'), cancelled: true });
+  assert.deepEqual(calls, ['POST', 'GET']);
+});
+
+test('Kubernetes cancellation-first fencing prevents queued closed enqueue from posting', async () => {
+  let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  let resolutions = 0, posts = 0;
+  const runner = new KubernetesRunner({ namespace: 'ocr' }, async () => {
+    resolutions++;
+    throw Object.assign(new Error('closed'), { code: 'pr_closed' });
+  });
+  runner.request = async (_, options = {}) => {
+    if (options.method === 'POST') posts++;
+    entered(); await gate; return { items: [], metadata: {} };
+  };
+  const cancel = runner.cancelPR(target); await started;
+  const enqueue = runner.enqueue(cancellationInput());
+  await Promise.resolve(); assert.equal(resolutions, 0);
+  release(); await cancel;
+  assert.equal((await enqueue).cancelled, true);
+  assert.equal(resolutions, 1); assert.equal(posts, 0);
+});
+
+test('Kubernetes confirms current closed authority only after acquiring the same-PR chain', async () => {
+  let release, entered, closed = true, confirmations = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const methods = [];
+  const runner = new KubernetesRunner({ namespace: 'ocr' }, async () => { entered(); await gate; return {}; });
+  runner.request = async (_, options = {}) => {
+    methods.push(options.method || 'GET');
+    return options.method === 'POST' ? {} : { items: [cancellableJob()], metadata: {} };
+  };
+  const enqueue = runner.enqueue(cancellationInput()); await started;
+  const cancel = runner.cancelPR(target, async () => { confirmations++; return closed; });
+  await Promise.resolve();
+  assert.equal(confirmations, 0, 'authority must not be checked before the queued operation settles');
+  closed = false; release(); await enqueue;
+  assert.deepEqual(await cancel, { cancelled: 0 });
+  assert.equal(confirmations, 1);
+  assert.deepEqual(methods, ['POST'], 'reopened PR must cause no list or deletion');
+});
+
+test('Kubernetes rejects invalid or unknown cancellation confirmation before any native mutation', async () => {
+  const runner = new KubernetesRunner({ namespace: 'ocr' });
+  runner.request = async () => assert.fail('confirmation failure must not list or delete Jobs');
+  for (const confirm of [null, true, {}, 'closed']) {
+    await assert.rejects(runner.cancelPR(target, confirm), { code: 'invalid_pr_confirmation' });
+  }
+  const unavailable = Object.assign(new Error('provider unavailable'), { code: 'pr_state_unavailable' });
+  await assert.rejects(runner.cancelPR(target, async () => { throw unavailable; }), unavailable);
+  assert.deepEqual(await runner.cancelPR(target, async () => false), { cancelled: 0 });
+});
 
 test('job spec: webhook dedupe name vs manual suffix, env contract', () => {
   const cfg = {
@@ -126,7 +304,7 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
     }
     if (req.url === '/api/v1/user') return json(200, { login: 'alice' });
     if (req.url.includes('/pulls/9')) {
-      return json(200, { number: 9, title: 'fix: gitea hook', base: { ref: 'main' }, head: { sha: 'beef1234'.padEnd(40, '0') }, body: 'Closes #8' });
+      return json(200, { state: 'open', number: 9, title: 'fix: gitea hook', base: { ref: 'main' }, head: { sha: 'beef1234'.padEnd(40, '0') }, body: 'Closes #8' });
     }
     return json(404, { message: 'not found' });
   });
@@ -314,7 +492,7 @@ test('job spec: review tuning knobs are forwarded when set', () => {
   for (const key of Object.keys(keys)) assert.ok(!names.includes(key), `${key} must be absent`);
 });
 
-test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async () => {
+test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-recv-'));
   const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const keyPath = path.join(dir, 'key.pem');
@@ -332,6 +510,8 @@ test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async () => {
       };
       if (req.url.endsWith('/installation')) return json(200, { id: 123 });
       if (req.url.includes('/access_tokens')) return json(201, { token: 'inst-token' });
+      if (req.url.endsWith('/pulls/7')) return json(200, { state: 'open', number: 7,
+        base: { ref: 'main' }, head: { sha: 'abcdef1234'.padEnd(40, '0') } });
       return json(404, { message: 'not found' });
     });
   });
@@ -375,6 +555,10 @@ test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async () => {
   resetMetrics();
 
   const receiver = createServer();
+  t.after(() => {
+    for (const server of [receiver, github, k8s]) { server.close(); server.closeAllConnections(); }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
 
   const payload = JSON.stringify({

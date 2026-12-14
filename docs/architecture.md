@@ -7,17 +7,40 @@
 2. **Authenticate.** Provider is chosen by header (`X-Gitea-Event` ⇒ Gitea, else
    GitHub App). The HMAC-SHA256 signature is compared in constant time
    (`X-Hub-Signature-256`, or the hex `X-Gitea-Signature` for Gitea). Bad
-   signatures are 401; accepted deliveries are 202 *before* work starts.
+   signatures are 401; accepted deliveries are 202 after durable admission or
+   cancellation, before new review work starts.
 3. **Authorize.** GitHub: `OWNER`/`MEMBER`/`COLLABORATOR` for `/review`.
    Gitea: collaborator permission `owner`/`admin`/`write`.
-4. **Create the Job.** A `batch/v1` Job is named
+4. **Check current PR state.** The provider must confirm the PR is still open
+   before the worker can launch. Unknown state refuses launch. Signed
+   `pull_request.closed` deliveries recheck current state inside the runner's
+   serialized cancellation owner so a
+   late delivery does not cancel a reopened PR. Merges use that same event.
+5. **Create the Job.** A `batch/v1` Job is named
    `ocr-<owner>-<repo>-<pr>-<sha7>` (manual runs get a timestamp suffix). A
    duplicate delivery hits `409 AlreadyExists`, which is a no-op.
-5. **Run.** The Job clones the repo, fetches `refs/pull/<n>/head`, runs
+6. **Run.** The Job clones the repo, fetches `refs/pull/<n>/head`, runs
    `ocr review --from <base> --to <head> --format json`, then posts.
 
-The receiver keeps no queue and no state beyond in-memory metrics. Kubernetes is
-the queue.
+In the default backend Kubernetes is the queue. Closing a PR deletes only its
+matching bridge Jobs, with exact provider/repository/PR environment checks and
+UID/resource-version deletion preconditions. The Helm receiver role therefore
+includes `delete` on Jobs, without broader cluster permissions.
+
+The optional Docker backend owns a durable NFS queue. Close cancellation first
+persists `cancelReason: pr_closed`; queued work never starts, and active work is
+stopped through its verified container labels and ID. The terminal record is
+`failed` with reason `pr_closed`. Startup rechecks queued and recovered running
+PRs, covering close deliveries missed during downtime. An uncertain provider
+lookup refuses startup without terminating existing containers. Persisted
+cancellation resumes cleanup after a controller crash and never replays work.
+
+Both worker modes check the same provider state again before any OCR command or
+checkout. This covers Kubernetes Pending Jobs that start after a close delivery
+was missed. Closed PRs exit with code 3; unknown provider state exits with code 1.
+Neither path runs inference or posts a failure review. Existing running workers
+keep their immutable image until they finish; the worker-start guard applies to
+the updated image.
 
 ## Job environment
 

@@ -31,6 +31,14 @@ The default worker limit is one active job (4 GiB RAM, 2 CPUs, 256 processes),
 with a bounded queue. These are separate from OCR's internal request concurrency.
 The Docker receiver binds loopback unless `OCR_HOST` is explicitly configured.
 
+PR close/merge cancellation uses the existing `pull_request` webhook subscription;
+no additional GitHub App event is needed. The receiver checks current provider
+state before cancelling, and the Docker queue checks again before launch and
+when recovering after downtime. Cancelled jobs retain `failed` / `pr_closed`
+records for deduplication and diagnosis. Their owned containers are stopped and
+removed; unrelated PRs continue. A failed provider-state lookup blocks dispatch
+rather than treating unknown work as open.
+
 ```bash
 cp .env.example .env.local
 chmod 600 .env.local
