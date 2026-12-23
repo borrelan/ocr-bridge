@@ -16,6 +16,12 @@ const here = path.dirname(new URL(import.meta.url).pathname);
 const script = path.join(here, 'run-review.sh');
 const shim = path.join(here, 'git-shim.sh');
 const REAL_GIT = execFileSync('sh', ['-c', 'command -v git']).toString().trim();
+const timeoutSetting = process.env.OCR_TEST_COMMAND_TIMEOUT_MS ?? '10000';
+const commandTimeoutMs = Number(timeoutSetting);
+if (!/^\d+$/.test(timeoutSetting) || !Number.isSafeInteger(commandTimeoutMs)
+    || commandTimeoutMs < 10000 || commandTimeoutMs > 120000) {
+  throw new Error('OCR_TEST_COMMAND_TIMEOUT_MS must be an integer from 10000 through 120000');
+}
 
 const gitEnv = {
   GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid',
@@ -89,7 +95,7 @@ const root = process.argv[1];
 const server = http.createServer((req, res) => {
   fs.appendFileSync(path.join(root, 'api-requests.log'), req.method + ' ' + req.url + '\\n');
   res.setHeader('Content-Type', 'application/json');
-  if (req.method !== 'GET' || req.url !== '/repos/o/r/pulls/7') {
+  if (req.method !== 'GET' || !['/repos/o/r/pulls/7', '/repos/o/r/pulls/8'].includes(req.url.toLowerCase())) {
     res.writeHead(404); res.end('{}'); return;
   }
   const file = path.join(root, 'pr-state.json');
@@ -114,8 +120,7 @@ server.listen(0, '127.0.0.1', () => fs.writeFileSync(path.join(root, 'api-port')
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   const githubApi = 'http://127.0.0.1:' + fs.readFileSync(portFile, 'utf8');
-  const run = (env, args = []) => {
-    const result = spawnSync('bash', [script, ...args], {
+  const runOptions = env => ({
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         ...gitEnv,
@@ -131,8 +136,9 @@ server.listen(0, '127.0.0.1', () => fs.writeFileSync(path.join(root, 'api-port')
         ...env,
       },
       encoding: 'utf8',
-      timeout: 10000,
+      timeout: commandTimeoutMs,
     });
+  const readResult = result => {
     const read = (name) => (fs.existsSync(path.join(root, name))
       ? fs.readFileSync(path.join(root, name), 'utf8').trim().split('\n').filter(Boolean)
       : []);
@@ -144,12 +150,356 @@ server.listen(0, '127.0.0.1', () => fs.writeFileSync(path.join(root, 'api-port')
       posts: read('poster.log').map((line) => JSON.parse(line)),
     };
   };
-  return { root, work, publish, run, githubApi };
+  const run = (env, args = []) => readResult(spawnSync('bash', [script, ...args], runOptions(env)));
+  const runAsync = (env, args = []) => new Promise((resolve, reject) => {
+    const child = spawn('bash', [script, ...args], runOptions(env));
+    let stderr = '';
+    child.stdout.resume(); child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', status => resolve(readResult({ status, stderr })));
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise(resolve => child.once('close', resolve));
+        child.kill('SIGKILL'); await exited;
+      }
+    });
+  });
+  return { root, work, publish, run, runAsync, githubApi };
 };
 
 const reset = (root) => {
   for (const name of ['ocr.log', 'ocr-config.log', 'poster.log']) fs.rmSync(path.join(root, name), { force: true });
 };
+
+const cacheFixture = async t => {
+  const f = await setup(t);
+  const base = commit(f.work, 'base.txt', 'base\n', 'base');
+  const head = commit(f.work, 'src/a.rs', 'fn first() {}\n', 'first');
+  f.publish({ 'refs/heads/main': base, 'refs/pull/7/head': head });
+  const cache = path.join(f.root, 'cache'); fs.mkdirSync(cache);
+  const env = (name, extra = {}) => ({ BASE_REF: 'main', HEAD_SHA: head, OCR_GIT_CACHE_DIR: cache,
+    OCR_JOB_NAME: name, OCR_TMPDIR: path.join(f.root, name + '-tmp'),
+    OCR_WORKDIR: path.join(f.root, name + '-repo'), ...extra });
+  return { ...f, base, head, cache, env, bare: path.join(cache, 'repo.git') };
+};
+
+test('shared cache reuses objects, pins both endpoints and preserves force-pushed old checkouts through GC', async t => {
+  const f = await cacheFixture(t);
+  const first = f.run(f.env('first'));
+  assert.equal(first.status, 0, first.stderr);
+  const old = path.join(f.root, 'first-repo');
+  assert.equal(fs.readFileSync(path.join(old, '.git/objects/info/alternates'), 'utf8').trim(), path.join(f.bare, 'objects'));
+  assert.match(git(old, 'count-objects', '-v'), /^count: 0\nsize: 0\nin-pack: 0\npacks: 0\n/);
+  assert.equal(git(f.root, '--git-dir=' + f.bare, 'config', 'gc.auto'), '0');
+  assert.equal(git(f.root, '--git-dir=' + f.bare, 'config', 'maintenance.auto'), 'false');
+  const lockInode = fs.statSync(path.join(f.cache, 'lock')).ino;
+  git(f.work, 'checkout', '-q', '-B', 'replacement', f.base);
+  const replacement = commit(f.work, 'src/a.rs', 'fn replacement() {}\n', 'replacement');
+  git(f.work, 'checkout', '-q', '-B', 'new-base', f.base);
+  const newBase = commit(f.work, 'unrelated.txt', 'new base\n', 'new base');
+  f.publish({ 'refs/heads/main': newBase, 'refs/pull/7/head': replacement });
+  const second = f.run(f.env('second', { HEAD_SHA: replacement }));
+  assert.equal(second.status, 0, second.stderr);
+  const current = path.join(f.root, 'second-repo');
+  assert.equal(git(current, 'rev-parse', 'HEAD'), replacement);
+  assert.equal(git(current, 'rev-parse', 'origin/main'), newBase);
+  assert.equal(fs.readFileSync(path.join(current, 'src/a.rs'), 'utf8'), 'fn replacement() {}\n');
+  for (const [name, base, head] of [['first', f.base, f.head], ['second', newBase, replacement]]) {
+    assert.equal(git(f.root, '--git-dir=' + f.bare, 'rev-parse', 'refs/heads/ocr-retained/' + name + '/base'), base);
+    assert.equal(git(f.root, '--git-dir=' + f.bare, 'rev-parse', 'refs/heads/ocr-retained/' + name + '/head'), head);
+  }
+  execFileSync('flock', ['-x', path.join(f.cache, 'lock'), REAL_GIT, '--git-dir=' + f.bare, 'gc', '--prune=now'], { env: { ...process.env, ...gitEnv }, stdio: 'pipe' });
+  assert.equal(git(old, 'rev-parse', 'HEAD'), f.head);
+  assert.equal(git(old, 'show', 'HEAD:src/a.rs'), 'fn first() {}');
+  assert.equal(fs.readFileSync(path.join(old, 'src/a.rs'), 'utf8'), 'fn first() {}\n');
+  assert.equal(fs.statSync(path.join(f.cache, 'lock')).ino, lockInode);
+  assert.doesNotMatch(fs.readFileSync(path.join(f.bare, 'config'), 'utf8'), /git-test-private|llm-test-private|\[credential/);
+});
+
+test('same-repository concurrent bootstraps serialize fetches and retain independent checkouts', async t => {
+  const f = await cacheFixture(t);
+  const otherHead = commit(f.work, 'src/b.rs', 'fn other() {}\n', 'other head');
+  f.publish({ 'refs/pull/8/head': otherHead });
+  const events = path.join(f.root, 'cache-fetch-events');
+  write(f.root, 'bin/git', `#!${process.execPath}
+const fs=require('node:fs'), cp=require('node:child_process');
+const args=process.argv.slice(2), fetch=args.includes('fetch')&&args.some(x=>x.startsWith('--git-dir='));
+if(fetch){fs.appendFileSync(${JSON.stringify(events)},'start\\n');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,100);}
+const result=cp.spawnSync(${JSON.stringify(REAL_GIT)},args,{stdio:'inherit'});
+if(fetch)fs.appendFileSync(${JSON.stringify(events)},'end\\n');
+process.exit(result.status??1);
+`);
+  fs.chmodSync(path.join(f.root, 'bin/git'), 0o755);
+  const results = await Promise.all([f.runAsync(f.env('parallel-a')),
+    f.runAsync(f.env('parallel-b', { PR_NUMBER: '8', HEAD_SHA: otherHead }))]);
+  for (const r of results) assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readFileSync(events, 'utf8').trim().split('\n'), ['start', 'end', 'start', 'end']);
+  for (const [name, head] of [['parallel-a', f.head], ['parallel-b', otherHead]]) {
+    assert.equal(git(path.join(f.root, name + '-repo'), 'rev-parse', 'HEAD'), head);
+  }
+  git(path.join(f.root, 'parallel-a-repo'), 'update-ref', 'refs/heads/private', f.base);
+  assert.throws(() => git(path.join(f.root, 'parallel-b-repo'), 'rev-parse', '--verify', 'refs/heads/private'));
+});
+
+test('cache checkpoint fetch pins an out-of-range commit before borrowing it', async t => {
+  const f = await cacheFixture(t);
+  git(f.work, 'checkout', '-q', '-b', 'checkpoint', f.base);
+  const checkpoint = commit(f.work, 'checkpoint.txt', 'old separate history\n', 'checkpoint');
+  f.publish({ 'refs/keep/checkpoint': checkpoint });
+  const r = f.run(f.env('checkpoint-job', { CHECKPOINT_SHA: checkpoint, CHECKPOINT_BASE_SHA: f.base }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(git(f.root, '--git-dir=' + f.bare, 'rev-parse', 'refs/heads/ocr-retained/checkpoint-job/checkpoint-' + checkpoint), checkpoint);
+  assert.equal(git(path.join(f.root, 'checkpoint-job-repo'), 'show', checkpoint + ':checkpoint.txt'), 'old separate history');
+  assert.match(r.reviews[0], new RegExp(`--from ${f.base} `), 'nonancestor checkpoint retains the full comparison');
+});
+
+test('cache shared clones retain gitlinks without initializing submodules', async t => {
+  const f = await cacheFixture(t);
+  write(f.work, '.gitmodules', '[submodule "nested"]\n path = nested\n url = file:///must-not-access-submodule\n');
+  git(f.work, 'add', '.gitmodules');
+  git(f.work, 'update-index', '--add', '--cacheinfo', '160000,' + f.head + ',nested');
+  git(f.work, 'commit', '-q', '-m', 'gitlink');
+  const head = git(f.work, 'rev-parse', 'HEAD');
+  f.publish({ 'refs/pull/7/head': head });
+  const r = f.run(f.env('gitlink-job', { HEAD_SHA: head }));
+  assert.equal(r.status, 0, r.stderr);
+  const checkout = path.join(f.root, 'gitlink-job-repo');
+  assert.equal(git(checkout, 'rev-parse', 'HEAD'), head);
+  assert.match(git(checkout, 'ls-files', '--stage', 'nested'), /^160000 /);
+  assert.equal(fs.existsSync(path.join(checkout, '.git/modules')), false);
+  assert.equal(fs.existsSync(path.join(checkout, 'nested/.git')), false);
+});
+
+test('cache bootstrap deadline reaps its writer and releases the persistent flock', async t => {
+  const f = await cacheFixture(t);
+  const pidFile = path.join(f.root, 'blocked-git-pid');
+  write(f.root, 'bin/git', `#!${process.execPath}
+const fs=require('node:fs'),cp=require('node:child_process'),args=process.argv.slice(2);
+if(args.includes('fetch')&&args.some(x=>x.startsWith('--git-dir='))){
+ fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);
+}else{const r=cp.spawnSync(${JSON.stringify(REAL_GIT)},args,{stdio:'inherit'});process.exit(r.status??1);}
+`);
+  fs.chmodSync(path.join(f.root, 'bin/git'), 0o755);
+  const deadlineMs = commandTimeoutMs > 10000 ? 60000 + Math.floor(commandTimeoutMs / 2) : 62000;
+  const r = f.run(f.env('deadline-job', { OCR_JOB_DEADLINE_AT: String(Date.now() + deadlineMs) }));
+  assert.notEqual(r.status, 0, r.stderr); assert.deepEqual(r.reviews, []); assert.deepEqual(r.posts, []);
+  assert.match(r.stderr, /execution budget exhausted/);
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  try { assert.match(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'), /\) [ZX] /); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const lock = spawnSync('flock', ['-n', path.join(f.cache, 'lock'), 'true'], { encoding: 'utf8', timeout: 1000 });
+  assert.equal(lock.status, 0, lock.stderr);
+});
+
+test('cache path/configuration substitution and stale requested heads fail without OCR or publication', async t => {
+  for (const kind of ['missing', 'symlink', 'lock', 'repository', 'origin', 'config', 'stale']) {
+    await t.test(kind, async t => {
+      const f = await cacheFixture(t);
+      if (['origin', 'config', 'stale'].includes(kind)) {
+        const initial = f.run(f.env('initial')); assert.equal(initial.status, 0, initial.stderr); reset(f.root);
+      }
+      const outside = path.join(f.root, 'outside'); fs.mkdirSync(outside);
+      if (kind === 'missing' || kind === 'symlink') {
+        fs.rmdirSync(f.cache);
+        if (kind === 'symlink') fs.symlinkSync(outside, f.cache);
+      } else if (kind === 'lock') fs.symlinkSync(path.join(outside, 'lock'), path.join(f.cache, 'lock'));
+      else if (kind === 'repository') fs.symlinkSync(outside, f.bare);
+      else if (kind === 'origin') git(f.root, '--git-dir=' + f.bare, 'config', 'remote.origin.url', 'https://other.example.test/other/repo.git');
+      else if (kind === 'config') {
+        fs.renameSync(path.join(f.bare, 'config'), path.join(outside, 'config'));
+        fs.symlinkSync(path.join(outside, 'config'), path.join(f.bare, 'config'));
+      } else {
+        const moved = commit(f.work, 'new.txt', 'new\n', 'moved'); f.publish({ 'refs/pull/7/head': moved });
+      }
+      const r = f.run(f.env('rejected'));
+      assert.notEqual(r.status, 0, r.stderr); assert.deepEqual(r.reviews, []); assert.deepEqual(r.posts, []);
+    });
+  }
+});
+
+const evidenceFixture = async t => {
+  const f = await setup(t);
+  fs.mkdirSync(path.join(f.root, 'tmp'));
+  const base = commit(f.work, 'base.txt', 'base\n', 'base');
+  const head = commit(f.work, 'src/a.rs', 'fn a() {}\n', 'change');
+  f.publish({ 'refs/heads/main': base, 'refs/pull/7/head': head });
+  const evidenceRoot = path.join(f.root, 'image evidence');
+  const evidencePath = path.join(evidenceRoot, 'o', 'r', head + '.json');
+  const bundle = { schema_version: 2, base_sha: base, head_sha: head, checks: [] };
+  const argvLog = path.join(f.root, 'review-argv.log');
+  const inferenceLog = path.join(f.root, 'inference.log');
+  // This fake models the native validation boundary, not a bridge schema parser.
+  write(f.root, 'bin/ocr', `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] !== 'review') process.exit(0);
+const { execFileSync } = require('node:child_process');
+const resolve = (...argv) => execFileSync(${JSON.stringify(REAL_GIT)}, argv, {encoding:'utf8'}).trim();
+const comparisonBase = resolve('merge-base', args[args.indexOf('--from') + 1], args[args.indexOf('--to') + 1]);
+const comparisonHead = resolve('rev-parse', args[args.indexOf('--to') + 1]);
+fs.writeFileSync(${JSON.stringify(path.join(f.root, 'comparison.json'))}, JSON.stringify({base:process.env.OCR_FROM_SHA, trustedBase:process.env.OCR_BASE_SHA, mode:process.env.OCR_REVIEW_MODE}));
+fs.appendFileSync(${JSON.stringify(path.join(f.root, 'ocr.log'))}, args.join(' ') + '\\n');
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + '\\n');
+const index = args.indexOf('--evidence');
+if (index !== -1) {
+  try {
+    const bundle = JSON.parse(fs.readFileSync(args[index + 1], 'utf8'));
+    if (bundle.schema_version !== 2 || bundle.base_sha !== comparisonBase
+        || bundle.head_sha !== comparisonHead) throw new Error('mismatched evidence');
+  } catch {
+    console.error('native evidence rejected before inference');
+    process.exit(78);
+  }
+}
+fs.appendFileSync(${JSON.stringify(inferenceLog)}, 'inference\\n');
+if (process.env.TEST_FAIL_PRIMARY === '1'
+    && fs.readFileSync(${JSON.stringify(argvLog)}, 'utf8').trim().split('\\n').length === 1) process.exit(7);
+fs.writeFileSync(args[args.indexOf('--output') + 1], JSON.stringify({status:'complete',comments:[]}));
+`);
+  const calls = () => fs.existsSync(argvLog)
+    ? fs.readFileSync(argvLog, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+  return { ...f, base, head, evidenceRoot, evidencePath, bundle, calls,
+    inferred: () => fs.existsSync(inferenceLog),
+    env: { BASE_REF: 'main', HEAD_SHA: head, OCR_EVIDENCE_ROOT: evidenceRoot } };
+};
+
+test('diverged base binds assessment and evidence to the effective merge-base', async t => {
+  const f = await evidenceFixture(t);
+  git(f.work, 'checkout', '-q', 'main');
+  git(f.work, 'reset', '--hard', f.base);
+  const tip = commit(f.work, 'base.txt', 'advanced\n', 'advance base');
+  f.publish({'refs/heads/main':tip});
+  write(f.evidenceRoot, 'o/r/' + f.head + '.json', JSON.stringify(f.bundle));
+  const result = f.run(f.env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(f.calls()[0][f.calls()[0].indexOf('--from') + 1], f.base);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root,'comparison.json'))), {base:f.base,trustedBase:tip,mode:'full'});
+});
+
+test('incremental evidence selects the exact range, retains a matching full comparison, and refuses stale evidence', async t => {
+  for (const kind of ['exact','full','stale']) {
+    const f = await evidenceFixture(t);
+    const next = commit(f.work, 'src/b.rs', 'fn b() {}\n', 'next');
+    f.publish({'refs/pull/7/head':next});
+    const exact = 'o/r/' + f.head + '..' + next + '.json';
+    const full = 'o/r/' + next + '.json';
+    write(f.evidenceRoot, full, JSON.stringify({...f.bundle,head_sha:next}));
+    if (kind !== 'full') write(f.evidenceRoot,exact,JSON.stringify({...f.bundle,base_sha:kind==='stale'?'a'.repeat(40):f.head,head_sha:next}));
+    const result = f.run({...f.env,HEAD_SHA:next,CHECKPOINT_SHA:f.head,CHECKPOINT_BASE_SHA:f.base});
+    assert.equal(result.status,kind==='stale'?1:0,result.stderr);
+    assert.equal(f.inferred(),kind!=='stale');
+    const args=f.calls()[0];
+    assert.equal(args[args.indexOf('--evidence')+1],path.join(f.evidenceRoot,kind==='full'?full:exact));
+    if(kind!=='stale') assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root,'comparison.json'))),{base:kind==='full'?f.base:f.head,trustedBase:f.base,mode:kind==='full'?'full':'incremental'});
+  }
+});
+
+test('incremental head-only stale evidence refuses inference instead of losing evidence', async t => {
+  const f = await evidenceFixture(t);
+  const next = commit(f.work, 'src/b.rs', 'fn b() {}\n', 'next');
+  f.publish({'refs/pull/7/head':next});
+  write(f.evidenceRoot, 'o/r/' + next + '.json', JSON.stringify({...f.bundle,base_sha:'a'.repeat(40),head_sha:next}));
+  const result = f.run({...f.env,HEAD_SHA:next,CHECKPOINT_SHA:f.head,CHECKPOINT_BASE_SHA:f.base});
+  assert.equal(result.status,1,result.stderr);
+  assert.equal(f.inferred(),false);
+  assert.deepEqual(f.calls(),[]);
+  assert.match(result.stderr,/trusted image evidence lookup failed/);
+});
+
+test('manual review without a checkpoint retains the full evidence comparison', async t => {
+  const f = await evidenceFixture(t);
+  write(f.evidenceRoot, 'o/r/' + f.head + '.json', JSON.stringify(f.bundle));
+  const result = f.run({...f.env,OCR_MANUAL_REVIEW:'1'});
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root,'comparison.json'))),{base:f.base,trustedBase:f.base,mode:'full'});
+});
+
+test('absent exact image evidence preserves review argv with the pinned comparison base', async t => {
+  const f = await evidenceFixture(t);
+  write(f.evidenceRoot, 'o/r/' + 'f'.repeat(40) + '.json', JSON.stringify(f.bundle));
+  write(f.evidenceRoot, 'other/r/' + f.head + '.json', JSON.stringify(f.bundle));
+  const r = f.run(f.env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(f.calls(), [['review', '--from', f.base, '--to', 'origin/pr-7',
+    '--format', 'json', '--audience', 'agent', '--output', path.join(f.root, 'tmp/result.json'),
+    '--concurrency', '8', '--rule', path.join(f.root, 'tmp/rule.json')]]);
+  assert.equal(r.posts.length, 1);
+});
+
+test('exact image evidence is one argv pair shared by primary and fallback', async t => {
+  const f = await evidenceFixture(t);
+  write(f.evidenceRoot, 'o/r/' + f.head + '.json', JSON.stringify(f.bundle));
+  const r = f.run({ ...f.env, TEST_FAIL_PRIMARY: '1', OCR_LLM_FALLBACK_MODEL: 'backup' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(f.calls().length, 2);
+  for (const args of f.calls()) {
+    assert.equal(args.filter(arg => arg === '--evidence').length, 1);
+    assert.equal(args[args.indexOf('--evidence') + 1], f.evidencePath);
+  }
+  assert.equal(r.posts.length, 1);
+});
+
+test('image evidence lookup normalizes repository casing only', async t => {
+  const f = await evidenceFixture(t);
+  write(f.evidenceRoot, 'o/r/' + f.head + '.json', JSON.stringify(f.bundle));
+  const r = f.run({ ...f.env, REPO: 'O/R', GIT_CONFIG_VALUE_0: 'https://github.com/O/R.git' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(f.calls().length, 1);
+  const args = f.calls()[0];
+  assert.equal(args[args.indexOf('--evidence') + 1], f.evidencePath);
+});
+
+test('symlink and nonregular image evidence are rejected before native review', async t => {
+  for (const kind of ['file symlink', 'directory symlink', 'directory', 'relative root']) {
+    await t.test(kind, async t => {
+      const f = await evidenceFixture(t);
+      const outside = path.join(f.root, 'outside');
+      write(outside, f.head + '.json', JSON.stringify(f.bundle));
+      if (kind === 'directory symlink') {
+        fs.mkdirSync(path.join(f.evidenceRoot, 'o'), { recursive: true });
+        fs.symlinkSync(outside, path.join(f.evidenceRoot, 'o/r'));
+      } else if (kind === 'directory') fs.mkdirSync(f.evidencePath, { recursive: true });
+      else if (kind === 'file symlink') {
+        fs.mkdirSync(path.dirname(f.evidencePath), { recursive: true });
+        fs.symlinkSync(path.join(outside, f.head + '.json'), f.evidencePath);
+      }
+      const r = f.run({ ...f.env, ...(kind === 'relative root' ? { OCR_EVIDENCE_ROOT: 'image evidence' } : {}) });
+      assert.equal(r.status, 1, r.stderr);
+      assert.deepEqual(f.calls(), []);
+      assert.equal(f.inferred(), false);
+      assert.equal(r.posts.length, 1);
+      assert.equal(r.posts[0].result.status, 'failed');
+    });
+  }
+});
+
+test('unsafe repository or head identity cannot select image evidence', async t => {
+  for (const bad of [{ REPO: 'o/../r' }, { HEAD_SHA: '../' + 'a'.repeat(40) }]) {
+    const f = await evidenceFixture(t);
+    const r = f.run({ ...f.env, ...bad });
+    assert.equal(r.status, 1, r.stderr);
+    assert.deepEqual(f.calls(), []);
+    assert.equal(f.inferred(), false);
+    assert.deepEqual(r.posts, []);
+  }
+});
+
+test('native malformed or mismatched evidence rejection never becomes an evidence-free fallback', async t => {
+  for (const kind of ['malformed', 'base', 'head']) {
+    const f = await evidenceFixture(t);
+    const raw = kind === 'malformed' ? '{' : JSON.stringify({ ...f.bundle,
+      ...(kind === 'base' ? { base_sha: 'a'.repeat(40) } : { head_sha: 'b'.repeat(40) }) });
+    write(f.evidenceRoot, 'o/r/' + f.head + '.json', raw);
+    const r = f.run({ ...f.env, OCR_LLM_FALLBACK_MODEL: 'backup' });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /native evidence rejected before inference/);
+    assert.equal(f.inferred(), false);
+    assert.equal(f.calls().length, 2);
+    for (const args of f.calls()) assert.equal(args[args.indexOf('--evidence') + 1], f.evidencePath);
+    assert.equal(r.posts.length, 1);
+    assert.equal(r.posts[0].result.status, 'failed');
+  }
+});
 
 test('new native jobs compose historical context before inference and pass the original policy identity', async t => {
   const f = await setup(t);
@@ -266,7 +616,7 @@ test('large review budgets are opt-in and independent of the per-group context c
       });
       assert.equal(r.status, 0, r.stderr);
       assert.equal(r.reviews.length, 1);
-      assert.match(r.reviews[0], /--from origin\/main --to origin\/pr-7 /);
+      assert.match(r.reviews[0], new RegExp(`--from ${base} --to origin/pr-7 `));
       assert.match(r.reviews[0], /--analysis(?: |$)/);
       assert.match(r.reviews[0], /--max-tokens 64000(?: |$)/);
       assert.match(r.reviews[0], /--timeout 0(?: |$)/);
@@ -311,7 +661,7 @@ test('a rebase onto a newer base with the same patch carries the review forward'
   });
   assert.equal(off.status, 0, off.stderr);
   assert.equal(off.reviews.length, 1);
-  assert.match(off.reviews[0], new RegExp(`--from origin/main `));
+  assert.match(off.reviews[0], new RegExp(`--from ${m2} `));
 
   // A failed carry-forward (no summary to update) falls back to a review.
   reset(root);

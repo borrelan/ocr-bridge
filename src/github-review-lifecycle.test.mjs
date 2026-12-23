@@ -25,14 +25,14 @@ async function scenario(t) {
   t.after(() => { api.server.closeAllConnections(); api.server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const publish = async (findings, { sequence = 1, head = String(sequence).repeat(40), mode = 'full',
     paths = ['src/a.py', 'src/b.py'], failed = [], policy = POLICY, rejected = false,
-    nits = 'false', env = {}, errorCode } = {}) => {
+    nits = 'false', env = {}, errorCode, terminal } = {}) => {
     state.head = head;
     const items = paths.map(p => ({ path: p, item_id: digest(p), fingerprint: digest('source:' + p) }));
     const failures = items.filter(x => failed.includes(x.path));
-    const data = { status: failures.length ? 'partial' : 'complete', comments: findings,
+    const data = { status: terminal || (failures.length ? 'partial' : 'complete'), comments: findings,
       summary: { files_reviewed: items.length },
       manifest: { schema_version: 'ocr.run-manifest/v1', run_id: 'run-' + sequence,
-        terminal_state: failures.length ? 'partial' : 'complete',
+        terminal_state: terminal || (failures.length ? 'partial' : 'complete'),
         input: { mode: 'range', resolved_head: head, resolved_base: BASE },
         coverage: { selected: items, completed: items.filter(x => !failed.includes(x.path)), reused: [],
           failed: failures.map(x => ({ ...x, classification: 'timeout' })), waived: [], excluded: [] } } };
@@ -254,6 +254,18 @@ test('a failed publication retains the previous owned checkpoint in every intent
   assert.equal(stateOf(state).run.head, '2'.repeat(40));
   assert.equal(stateOf(state).phase, 'publishing');
   assert.equal(stateOf(state).items.find(x => x.finding.path === B.path).delivery, 'uncertain');
+});
+
+test('partial and failed native coverage preserve the last completed checkpoint without claiming completeness', async t => {
+  for (const terminal of ['partial', 'failed']) {
+    const { state, publish } = await scenario(t);
+    await publish([A]);
+    const previous = parseCheckpoint(state.reports[0].body);
+    await publish([A], {sequence:2, failed:['src/b.py'], terminal});
+    assert.deepEqual(parseCheckpoint(state.reports[0].body), previous);
+    assert.match(state.reports[0].body, new RegExp(`Status: \\*\\*${terminal === 'partial' ? 'Partial' : 'Failed'}\\*\\*`));
+    assert.doesNotMatch(state.reports[0].body, /Coverage: Complete/);
+  }
 });
 
 test('an existing inline finding routed to summary-only is counted once', async t => {

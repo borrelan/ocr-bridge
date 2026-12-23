@@ -155,9 +155,8 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
     const operational = final ? warnings : [...warnings, { code: 'publication_in_progress', message: 'Finding updates are being reconciled; this publication is not complete.' }];
     const body = format.summary({ data, admitted: findings.admitted, posted, total: findings.admitted.length,
       suppressed, excluded: findings.excluded, duplicates: findings.duplicates, failed,
-      deferred: findings.deferred, checkpoint: final && !failed.length && !warnings.length ? checkpoint
-        : reportStatus(data) === 'Complete' && priorCheckpoint
-          ? { head: priorCheckpoint[1], base: priorCheckpoint[2] } : null,
+      deferred: findings.deferred, checkpoint: final && !failed.length && !warnings.length ? checkpoint : null,
+      retainedCheckpoint: priorCheckpoint ? { head: priorCheckpoint[1], base: priorCheckpoint[2] } : null,
       round, nitsSummaryOnly, context: format.context, publicationWarnings: operational, style })
       + cumulative() + '\n\n' + encodeLifecycle(ledger);
     if (body.length > 65536) throw fault('report_exceeds_github_limit');

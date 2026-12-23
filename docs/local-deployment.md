@@ -24,6 +24,38 @@ temporary files, results, durable queue records and redacted worker logs stay
 under that root. Docker layers and the immutable Node runtime use local storage;
 Docker overlay storage must not be placed on NFS.
 
+New Docker jobs reuse `OCR_DATA_ROOT/cache/git/<sha256>` for Git objects. The
+derived key separates providers, scheme/authorities and repositories. There is
+no cache-root option or local-disk fallback. LocalRunner mounts only the selected
+worker-owned leaf RW at the same absolute path inside the worker and supplies
+reserved `OCR_GIT_CACHE_DIR`; neither a webhook nor launch-time credentials can
+override it. The worker image must contain Git and util-linux `flock` (the native
+overlay verifies that prerequisite). Direct/Kubernetes workers without the cache
+environment keep their existing uncached preparation.
+
+The trusted bootstrap locks that repository, fetches current remote refs, checks
+the admitted head and creates an independent shared clone in the existing job
+workspace. It pins both base and head, and any borrowed checkpoint commit, under
+`refs/heads/ocr-retained/<job>/`. Automatic GC/maintenance and eviction are off.
+Keep the cache and pins while its job workspaces remain retained, including
+failed/interrupted jobs. Any later operator maintenance must use the persistent
+`lock` file in that leaf and preserve all borrower refs. Never unlink that lock
+inode, delete a cache to retry a failed review, or remove pins based only on job
+completion. Missing/unsafe configured cache or remote-fetch failure stops the
+job instead of using stale objects or silently switching preparation paths.
+
+Shared-clone alternates contain the absolute cache path. Host/native readers
+need that same retained leaf and their normal qualified filesystem permissions.
+A separate trusted export/collector container must receive the exact leaf RO at
+the same absolute destination in addition to the retained source RO mount. Its
+launcher must validate the expected alternate; do not automatically mount paths
+read from an untrusted repository. Native Collect reads Git objects before it
+creates analyzer snapshots, so the later analyzer sandboxes need no cache mount.
+The deployment's existing collector harness must be updated before collecting
+from cached checkouts. Optional local-SSD cache placement and independent
+per-repository benchmarks remain later measured choices; source tests do not
+establish write savings or review quality.
+
 Configure `OCR_WORKER_UID` and `OCR_WORKER_GID` for the non-root worker identity.
 The receiver needs authority to provision its owned job directories for that
 identity and access the Docker socket. Run only one receiver per data root.
@@ -51,6 +83,41 @@ The image installs the pinned official OCR package. It does not require a privat
 artifact directory or a custom fork of the OCR engine. Runtime self-updates are
 disabled. The receiver container image remains the upstream Kubernetes receiver;
 the local service runs the Node entrypoint directly with Docker CLI access.
+
+### Optional qualified native worker overlay
+
+`Dockerfile.job.native` adopts an explicitly qualified native OCR executable in
+the existing worker image. The operator supplies `BASE_JOB_IMAGE` as the exact
+local base image ID or digest and assembles a narrow private build context with
+this Dockerfile, `native/opencodereview` (the qualified ELF), the canonical
+`src/run-review.sh`, `src/post-review.mjs`, `src/github-review-lifecycle.mjs`,
+`src/review-api.mjs`, and an `evidence/` directory, which may be empty. Do not use
+the repository's broad runtime tree or copy its default `.dockerignore` into
+that context. Keep binaries, evidence bundles, `.env` files and credentials out
+of Git. Verify the executable digest/source revision and base image before
+building; the overlay checks `--version` with networking disabled. It replaces
+the launcher deliberately and inherits the worker entrypoint and runtime policy.
+The receiver's existing `OCR_JOB_IMAGE` setting selects the resulting image.
+
+The worker first looks for `<effective-base>..<full-head>.json` under the repository directory, then
+`/usr/local/share/ocr-bridge/evidence/<lowercase-owner>/<lowercase-repo>/<full-head>.json`
+after verifying the checked-out head. A head-only bundle bound to the full merge base selects full review when an incremental checkpoint was eligible. A regular, non-symlink file is passed as
+one `--evidence` argument to both primary and fallback OCR invocations. Missing
+evidence preserves ordinary behavior; unsafe file/directory types fail the job.
+The operator-only `OCR_EVIDENCE_ROOT` override must be an absolute trusted path;
+it is not a webhook or review-instruction option and must not point into the
+checkout or a shared untrusted mount. The production default is fixed in the
+overlay. No additional host mounts or Docker socket access are required.
+
+Native OCR remains responsible for bundle schema, comparison endpoints, privacy
+and identity validation. Supplied malformed or mismatched evidence fails native
+validation before inference; fallback receives the same evidence and cannot
+silently discard it. Image placement is trusted operator provenance, while the
+bundle's analyzer/configuration claims remain producer assertions, not
+authenticated execution proof. Run collectors beforehand in isolated analysis
+containers or existing CI, never execute project checks in the credential-bearing
+model worker. Qualify the built image and one canary through the existing runner
+and publisher before wider adoption; source tests do not establish deployment.
 
 ## Optional extended reports
 

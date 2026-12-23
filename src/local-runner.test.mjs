@@ -337,9 +337,12 @@ test('private stdin credentials, multiline public env, hardened mounts and redac
   assert.ok(args.includes('OCR_HOME=/tmp/ocr-home'));
   assert.ok(args.includes('OCR_BACKGROUND=Title\n\nBody'));
   const mounts = args.filter((v, i) => args[i - 1] === '--mount');
-  assert.equal(mounts.length, 2);
+  assert.equal(mounts.length, 3);
   assert.ok(mounts.some(v => v.includes(path.join(f.root, 'workspaces/ocr-secure')) && v.includes('target=/workspace')));
   assert.ok(mounts.some(v => v.includes(path.join(f.root, 'tmp/ocr-secure')) && v.includes('target=/tmp')));
+  const cache = args.find(v => v.startsWith('OCR_GIT_CACHE_DIR=')).slice('OCR_GIT_CACHE_DIR='.length);
+  assert.match(cache, new RegExp('^' + f.root + '/cache/git/[a-f0-9]{64}$'));
+  assert.ok(mounts.includes(`type=bind,source=${cache},target=${cache}`));
   const retained = (await fs.readFile(path.join(f.root, 'state/jobs/ocr-secure.json'), 'utf8'))
     + (await fs.readFile(path.join(f.root, 'results/ocr-secure/review.log'), 'utf8')) + JSON.stringify(events);
   for (const secret of Object.values(credentials)) {
@@ -348,6 +351,48 @@ test('private stdin credentials, multiline public env, hardened mounts and redac
   assert.match(retained, /REDACTED/);
   assert.ok(!events.some(e => e.type === 'logs'), 'Docker must never retain job output on local storage');
   assert.equal((await fs.readdir(f.daemon)).filter(n => n.endsWith('.container')).length, 0);
+});
+
+test('cache leaves separate effective provider/authority/repository and cannot be redirected', { timeout: 15000 }, async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  const inputs = [
+    job('ocr-cache-default'),
+    job('ocr-cache-case', { repo: 'OWNER/REPO' }),
+    job('ocr-cache-repo', { repo: 'other/repo' }),
+    job('ocr-cache-host', { env: [{ name: 'GIT_HOST', value: 'git.example.test' }] }),
+    job('ocr-cache-gitea', { env: [{ name: 'GIT_PROVIDER', value: 'gitea' }, { name: 'GIT_HOST', value: 'github.com' }, { name: 'GIT_SCHEME', value: 'https' }] }),
+  ];
+  const leaves = [];
+  for (const input of inputs) {
+    await runner.enqueue(input); assert.equal((await settled(f, input.name)).status, 'succeeded');
+    const args = (await f.events()).find(e => e.type === 'create' && e.args.includes('ocrjob-' + input.name)).args;
+    const leaf = args.find(v => v.startsWith('OCR_GIT_CACHE_DIR=')).slice('OCR_GIT_CACHE_DIR='.length);
+    const cacheMounts = args.filter(v => v.startsWith('type=bind,source=' + path.join(f.root, 'cache')));
+    assert.deepEqual(cacheMounts, [`type=bind,source=${leaf},target=${leaf}`]);
+    const stat = await fs.stat(leaf);
+    assert.equal(stat.uid, workerIdentity.uid); assert.equal(stat.gid, workerIdentity.gid);
+    assert.equal(stat.mode & 0o777, 0o700);
+    leaves.push(leaf);
+  }
+  assert.equal(leaves[0], leaves[1]);
+  assert.equal(new Set([leaves[0], ...leaves.slice(2)]).size, 4);
+  await assert.rejects(runner.enqueue(job('ocr-cache-forged', { env: [{ name: 'OCR_GIT_CACHE_DIR', value: '/other' }] })), { code: 'reserved_env' });
+  await runner.close();
+  const dynamic = f.make({ resolveEnv: async () => ({ ...credentials, OCR_GIT_CACHE_DIR: '/other' }) });
+  await dynamic.init(); await dynamic.enqueue(job('ocr-cache-dynamic'));
+  assert.equal((await settled(f, 'ocr-cache-dynamic')).status, 'failed');
+  assert.equal((await f.events()).some(e => e.type === 'create' && e.args.includes('ocrjob-ocr-cache-dynamic')), false);
+});
+
+test('unsafe cache storage and credential-bearing clone authorities fail before Docker create', { timeout: 10000 }, async t => {
+  for (const kind of ['symlink', 'file', 'authority']) {
+    const f = await fixture(t); const runner = f.make(); await runner.init();
+    if (kind === 'symlink') await fs.symlink(f.daemon, path.join(f.root, 'cache/git'));
+    else if (kind === 'file') await fs.writeFile(path.join(f.root, 'cache/git'), 'preserve');
+    await runner.enqueue(job('ocr-unsafe-cache', { env: kind === 'authority' ? [{ name: 'GIT_HOST', value: 'user:password@github.com' }] : [] }));
+    assert.equal((await settled(f, 'ocr-unsafe-cache')).status, 'failed');
+    assert.equal((await f.events()).some(e => e.type === 'create'), false);
+  }
 });
 
 test('configured worker can traverse owned parents and write both job mounts', { timeout: 30000 }, async t => {
@@ -578,8 +623,10 @@ test('shutdown cancels the exact active container while preserving queued jobs f
   assert.equal((await settled(f, 'ocr-queued')).status, 'succeeded');
 });
 
-async function seed(f, name, { running = false, exitCode = 0, missing = false, expired = false, foreign = false } = {}) {
+async function seed(f, name, { running = false, exitCode = 0, missing = false, expired = false, foreign = false,
+  manual = false, id = 'b'.repeat(64) } = {}) {
   const task = job(name);
+  if (manual) task.env.push({ name: 'OCR_MANUAL_REVIEW', value: 'true' });
   const record = { version: 1, job: task, status: 'running', createdAt: new Date().toISOString(),
     startedAt: new Date(Date.now() - (expired ? 10000 : 0)).toISOString(), runId: 'old-run',
     containerName: 'ocrjob-' + name };
@@ -589,12 +636,53 @@ async function seed(f, name, { running = false, exitCode = 0, missing = false, e
     const labels = { 'ocr-bridge.root': createHash('sha256').update(f.root).digest('hex'),
       'ocr-bridge.run': 'old-run', 'ocr-bridge.job': name };
     if (foreign) labels['ocr-bridge.run'] = 'not-our-run';
-    const c = { Name: record.containerName, Id: 'b'.repeat(64),
+    const c = { Name: record.containerName, Id: id,
       State: { Running: running, Status: running ? 'running' : 'exited', ExitCode: exitCode },
-      Config: { Labels: labels, Env: Object.entries(credentials).map(([k,v]) => k + '=' + v) } };
+      Config: { Labels: labels, Env: [...Object.entries(credentials).map(([k,v]) => k + '=' + v),
+        ...(manual ? ['OCR_MANUAL_REVIEW=true'] : [])] } };
     await fs.writeFile(path.join(f.daemon, c.Name + '.container'), JSON.stringify(c));
   }
 }
+
+test('manual recovery distinguishes a running request from stale automatic and queued manual work', { timeout: 10000 }, async t => {
+  for (const authority of ['new-head', 'closed', 'unknown']) await t.test(authority, async sub => {
+    const f = await fixture(sub); const original = f.make(); await original.init(); await original.close();
+    await seed(f, 'ocr-manual-recover-a', { running: true, manual: true, id: 'c'.repeat(64) });
+    await seed(f, 'ocr-automatic-recover-a', { running: true, id: 'd'.repeat(64) });
+    await fs.writeFile(path.join(f.root, 'state/jobs/ocr-manual-queued-a.json'), JSON.stringify({ version: 1,
+      job: job('ocr-manual-queued-a', { env: [{ name: 'OCR_MANUAL_REVIEW', value: 'true' }] }),
+      status: 'queued', createdAt: new Date().toISOString() }));
+    let checks = 0;
+    const runner = f.make({ maxRunning: 2, verifyHead: true, checkJob: async () => {
+      checks++;
+      if (authority === 'unknown') throw new Error('provider authority unavailable');
+      return authority === 'closed' ? { state: 'closed', head: null } : { state: 'open', head: 'b'.repeat(40) };
+    } });
+    if (authority === 'unknown') {
+      await assert.rejects(runner.init(), { code: 'job_preflight_failed' });
+      for (const name of ['ocr-manual-recover-a', 'ocr-automatic-recover-a', 'ocr-manual-queued-a']) {
+        assert.equal((await f.read(name)).cancelReason, undefined);
+      }
+      assert.deepEqual(await f.events(), []);
+      return;
+    }
+    await runner.init();
+    const manual = await settled(f, 'ocr-manual-recover-a');
+    const automatic = await settled(f, 'ocr-automatic-recover-a');
+    const queued = await settled(f, 'ocr-manual-queued-a');
+    assert.equal(checks, 1, 'authority is cached, while its cancellation decision is applied per record');
+    assert.equal(manual.status, authority === 'closed' ? 'failed' : 'succeeded');
+    assert.equal(manual.cancelReason, authority === 'closed' ? 'pr_closed' : undefined);
+    assert.equal(automatic.reason, authority === 'closed' ? 'pr_closed' : 'pr_superseded');
+    assert.equal(queued.reason, authority === 'closed' ? 'pr_closed' : 'pr_superseded');
+    const events = await f.events();
+    assert.equal(events.some(e => e.type === 'create' || e.type === 'start'), false);
+    const terminations = events.filter(e => e.type === 'termination-intent');
+    assert.equal(terminations.length, authority === 'closed' ? 2 : 1);
+    assert.ok(terminations.every(e => e.cancelReason === (authority === 'closed' ? 'pr_closed' : 'pr_superseded')));
+    assert.equal(manual.cleanupPending, false); assert.equal(automatic.cleanupPending, false);
+  });
+});
 
 for (const scenario of [
   { label: 'running reattachment', running: true, expected: 'succeeded' },
@@ -627,6 +715,144 @@ test('foreign container at the expected name is never stopped, removed or treate
 
 const prClosed = () => Object.assign(new Error('closed'), { code: 'pr_closed' });
 
+test('force-push return head creates an idempotent generation without changing the original record or artifacts', { timeout: 10000 }, async t => {
+  const f = await fixture(t); let head = HEAD;
+  const runner = f.make({ verifyHead: true, maxQueued: 1,
+    checkJob: async task => ({ state: 'open', head: task.pr === 99 ? HEAD : head }) });
+  await runner.init();
+  await runner.enqueue(job('ocr-return-blocker', { pr: 99, env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  const a = job('ocr-return-a');
+  await runner.enqueue(a);
+  for (const kind of ['workspaces', 'results']) {
+    const dir = path.join(f.root, kind, a.name); await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'retained'), 'original A evidence');
+  }
+  head = 'b'.repeat(40); await runner.enqueue(job('ocr-return-b', { head }));
+  const original = await f.read(a.name);
+  assert.equal(original.reason, 'pr_superseded');
+  head = HEAD;
+  const returned = await runner.enqueue(a);
+  assert.equal(returned.created, true); assert.equal(returned.name, 'ocr-return-a-g1');
+  assert.equal((await f.read('ocr-return-b')).reason, 'pr_superseded');
+  assert.deepEqual(await runner.enqueue(a), { created: false, name: returned.name });
+  assert.deepEqual(await f.read(a.name), original);
+  for (const kind of ['workspaces', 'results']) assert.equal(await fs.readFile(path.join(f.root, kind, a.name, 'retained'), 'utf8'), 'original A evidence');
+  head = 'b'.repeat(40); const again = await runner.enqueue(job('ocr-return-b', { head }));
+  assert.equal(again.name, 'ocr-return-b-g1');
+  head = HEAD; const twice = await runner.enqueue(a);
+  assert.equal(twice.name, 'ocr-return-a-g2');
+  assert.deepEqual(await runner.enqueue(a), { created: false, name: twice.name });
+  assert.deepEqual(await f.read(a.name), original);
+});
+
+test('force-push return head can advance while the original superseded worker is still cleaning up', { timeout: 10000 }, async t => {
+  const f = await fixture(t); let head = HEAD, release, entered;
+  const gate = new Promise(r => { release = r; }), waiting = new Promise(r => { entered = r; });
+  const runner = f.make({ verifyHead: true, checkJob: async () => ({ state: 'open', head }) });
+  await runner.init();
+  await runner.enqueue(job('ocr-return-running', { env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  const terminate = runner._terminate.bind(runner);
+  runner._terminate = async record => { if (record.job.name === 'ocr-return-running') { entered(); await gate; } return terminate(record); };
+  try {
+    head = 'b'.repeat(40); await runner.enqueue(job('ocr-return-running-b', { head })); await waiting;
+    assert.equal((await f.read('ocr-return-running')).cancelReason, 'pr_superseded');
+    head = HEAD; const returned = await runner.enqueue(job('ocr-return-running'));
+    assert.equal(returned.created, true); assert.equal(returned.name, 'ocr-return-running-g1');
+    assert.deepEqual(await runner.enqueue(job('ocr-return-running')), { created: false, name: returned.name });
+  } finally { release(); }
+  assert.equal((await settled(f, 'ocr-return-running')).reason, 'pr_superseded');
+  assert.equal((await settled(f, 'ocr-return-running-g1')).status, 'succeeded');
+});
+
+test('verified supersession rejects out-of-order and unavailable authority before changing queued work', { timeout: 10000 }, async t => {
+  const f = await fixture(t); let head = HEAD, unavailable = false;
+  const runner = f.make({ verifyHead: true, maxQueued: 1, checkJob: async task => {
+    if (unavailable) throw new Error('provider unavailable');
+    return { state: 'open', head: task.pr === 99 ? HEAD : head };
+  } });
+  await runner.init();
+  await runner.enqueue(job('ocr-supersede-blocker', { pr: 99, env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  await runner.enqueue(job('ocr-supersede-old'));
+  head = 'b'.repeat(40); unavailable = true;
+  await assert.rejects(runner.enqueue(job('ocr-supersede-new', { head })));
+  assert.equal((await f.read('ocr-supersede-old')).cancelReason, undefined);
+  unavailable = false;
+  let successorPersisted = false;
+  const save = runner._save.bind(runner);
+  runner._save = async record => {
+    if (record.job.name === 'ocr-supersede-old' && record.cancelReason) {
+      assert.equal((await f.read('ocr-supersede-new')).job.head, head);
+      successorPersisted = true;
+    }
+    return save(record);
+  };
+  await runner.enqueue(job('ocr-supersede-new', { head }));
+  assert.equal(successorPersisted, true);
+  assert.equal((await f.read('ocr-supersede-old')).reason, 'pr_superseded');
+  await assert.rejects(runner.enqueue(job('ocr-late-old')), { code: 'pr_superseded' });
+  assert.equal((await f.read('ocr-supersede-new')).cancelReason, undefined);
+  assert.equal((await runner.enqueue(job('ocr-same-new', { head }))).created, false);
+  assert.equal(await runner.inFlight('owner/repo', 7, head, { provider: 'github', manual: true, instruction: '' }), true);
+  assert.equal(await runner.inFlight('owner/repo', 7, head, { provider: 'github', manual: true, instruction: 'security' }), false);
+});
+
+test('verified running supersession uses owned cleanup and preserves provider PR and manual identities', { timeout: 10000 }, async t => {
+  const f = await fixture(t); let head = HEAD;
+  const runner = f.make({ verifyHead: true, checkJob: async task => ({ state: 'open',
+    head: task.env.some(e => e.name === 'GIT_PROVIDER' && e.value === 'gitea') || task.pr !== 7 || task.repo !== 'owner/repo' ? task.head : head }) });
+  await runner.init();
+  await runner.enqueue(job('ocr-running-old', { env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  for (const [name, extra] of [['ocr-sup-other-pr', { pr: 8 }], ['ocr-sup-other-repo', { repo: 'other/repo' }],
+    ['ocr-sup-other-provider', { env: [{ name: 'GIT_PROVIDER', value: 'gitea' }, { name: 'GIT_HOST', value: 'git.example.test' }] }]]) await runner.enqueue(job(name, extra));
+  const manual = instruction => [{ name: 'OCR_MANUAL_REVIEW', value: 'true' }, { name: 'OCR_INSTRUCTION', value: instruction }];
+  await runner.enqueue(job('ocr-manual-one', { env: manual('security') }));
+  assert.equal((await runner.enqueue(job('ocr-manual-duplicate', { env: manual('security') }))).created, false);
+  assert.equal((await runner.enqueue(job('ocr-manual-two', { env: manual('performance') }))).created, true);
+  head = 'b'.repeat(40);
+  await runner.enqueue(job('ocr-running-new', { head }));
+  assert.equal((await f.read('ocr-manual-one')).cancelReason, undefined, 'automatic delivery must not cancel manual work');
+  const old = await settled(f, 'ocr-running-old');
+  assert.equal(old.reason, 'pr_superseded'); assert.equal(old.cancelReason, 'pr_superseded');
+  assert.equal(await runner.credentialBinding('ocr-running-old'), null);
+  assert.ok((await f.events()).some(e => e.type === 'termination-intent' && e.cancelReason === 'pr_superseded'));
+  for (const name of ['ocr-sup-other-pr', 'ocr-sup-other-repo', 'ocr-sup-other-provider']) assert.equal((await settled(f, name)).status, 'succeeded');
+});
+
+test('recovery verifies each retained head and resumes persisted supersession cleanup', { timeout: 10000 }, async t => {
+  const f = await fixture(t); const original = f.make(); await original.init(); await original.close();
+  await seed(f, 'ocr-sup-recover', { running: true });
+  const nextHead = 'b'.repeat(40);
+  await fs.writeFile(path.join(f.root, 'state/jobs/ocr-sup-successor.json'), JSON.stringify({ version: 1,
+    job: job('ocr-sup-successor', { head: nextHead }), status: 'queued', createdAt: new Date().toISOString() }));
+  const runner = f.make({ verifyHead: true, checkJob: async () => ({ state: 'open', head: nextHead }) });
+  await runner.init();
+  assert.equal((await settled(f, 'ocr-sup-recover')).reason, 'pr_superseded');
+  assert.equal((await settled(f, 'ocr-sup-successor')).status, 'succeeded');
+  await runner.close();
+  const record = await f.read('ocr-sup-recover'); record.cleanupPending = true;
+  await fs.writeFile(path.join(f.root, 'state/jobs/ocr-sup-recover.json'), JSON.stringify(record));
+  const resumed = f.make({ verifyHead: true, checkJob: () => assert.fail('terminal cancellation must not query authority') });
+  await resumed.init();
+  await until(async () => !(await f.read('ocr-sup-recover')).cleanupPending);
+  assert.equal((await f.read('ocr-sup-recover')).status, 'failed');
+  assert.equal((await f.read('ocr-sup-recover')).reason, 'pr_superseded');
+});
+
+test('launch rechecks head after asynchronous credentials without creating a stale container', { timeout: 10000 }, async t => {
+  let entered, release; const waiting = new Promise(r => { entered = r; }), gate = new Promise(r => { release = r; });
+  let head = HEAD;
+  const f = await fixture(t); const runner = f.make({ verifyHead: true,
+    checkJob: async () => ({ state: 'open', head }), resolveEnv: async () => { entered(); await gate; return credentials; } });
+  await runner.init(); await runner.enqueue(job('ocr-stale-before-launch')); await waiting;
+  head = 'b'.repeat(40); release();
+  assert.equal((await settled(f, 'ocr-stale-before-launch')).reason, 'pr_superseded');
+  assert.equal((await f.events()).some(e => e.type === 'create'), false);
+});
+
 test('cancelPR matches provider/repo/positive PR exactly, revokes credentials and is idempotent', { timeout: 10000 }, async t => {
   const f = await fixture(t); const runner = f.make(); await runner.init();
   await runner.enqueue(job('ocr-close-running', { env: [{ name: 'FAKE_HOLD_MS', value: '60000' }] }));
@@ -634,7 +860,8 @@ test('cancelPR matches provider/repo/positive PR exactly, revokes credentials an
   await runner.enqueue(job('ocr-close-queued', { head: 'b'.repeat(40) }));
   await runner.enqueue(job('ocr-other-repo', { repo: 'other/repo' }));
   await runner.enqueue(job('ocr-other-pr', { pr: 8 }));
-  await runner.enqueue(job('ocr-other-provider', { head: 'c'.repeat(40), env: [{ name: 'GIT_PROVIDER', value: 'gitea' }] }));
+  await runner.enqueue(job('ocr-other-provider', { head: 'c'.repeat(40), env: [
+    { name: 'GIT_PROVIDER', value: 'gitea' }, { name: 'GIT_HOST', value: 'git.example.test' }] }));
   assert.deepEqual(await runner.cancelPR({ provider: 'github', repo: 'OWNER/REPO', pr: 7 }), { cancelled: 2 });
   for (const name of ['ocr-close-running', 'ocr-close-queued']) {
     const record = await settled(f, name); assert.equal(record.status, 'failed');

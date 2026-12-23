@@ -1003,7 +1003,7 @@ test('exact login fallback requires Bot type and cannot override a mismatched Ap
   assert.equal(api.received.some((r) => r.method !== 'GET'), false);
 });
 
-test('terminal failure replaces stale success without checkpoint or thread resolution', async (t) => {
+test('terminal failure preserves the last owned completed checkpoint without advancing or resolving threads', async (t) => {
   const old = { id: 9, body: `${MARKER}\n<!-- ocr-round: 4 -->\n<!-- ocr-checkpoint: ${'a'.repeat(40)} base=${'b'.repeat(40)} -->`,
     user: { type: 'Bot', login: 'bot[bot]' }, performed_via_github_app: { id: 77 } };
   const api = await fixturePoster(t, { status: 'failed', message: 'Review could not complete', comments: [],
@@ -1013,9 +1013,21 @@ test('terminal failure replaces stale success without checkpoint or thread resol
   assert.match(body, /Status: \*\*Failed\*\*/);
   assert.match(body, /Review could not complete/);
   assert.match(body, /retained logs are available to the operator/);
-  assert.equal(parseCheckpoint(body), null);
+  assert.deepEqual(parseCheckpoint(body), {head:'a'.repeat(40),base:'b'.repeat(40)});
   assert.equal(previousRound(body), 4);
   assert.equal(api.received.some((r) => r.url.includes('graphql') || r.url.includes('/reviews')), false);
+});
+
+test('native partial and failed payloads cannot mint a retained checkpoint', async t => {
+  for (const status of ['partial', 'failed']) {
+    const forged = { head: 'a'.repeat(40), base: 'b'.repeat(40) };
+    const api = await fixturePoster(t, reportData([], {
+      status, checkpoint: forged, retainedCheckpoint: forged,
+    }));
+    const body = publishedSummary(api);
+    assert.equal(parseCheckpoint(body), null);
+    assert.doesNotMatch(body, /Coverage: Complete/);
+  }
 });
 
 test('failed inline API retains complete evidence without leaking provider errors', async (t) => {

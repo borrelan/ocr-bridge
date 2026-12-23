@@ -287,7 +287,7 @@ const identityLines = (context) => {
 
 export const buildSummary = ({
   data, posted = 0, total, admitted, suppressed = 0, excluded = 0, duplicates = 0,
-  failed = [], deferred = [], checkpoint, round = 0, nitsSummaryOnly = false,
+  failed = [], deferred = [], checkpoint, retainedCheckpoint, round = 0, nitsSummaryOnly = false,
   context = {}, publicationWarnings = [],
   style = 'native',
 }) => {
@@ -379,8 +379,10 @@ export const buildSummary = ({
     lines.push('</details>');
   }
   if (Number.isSafeInteger(round) && round > 0) lines.push('', `<!-- ocr-round: ${round} -->`);
-  if (status === 'Complete' && validSha(checkpoint?.head) && validSha(checkpoint?.base)) {
-    lines.push('', `${CHECKPOINT_PREFIX} ${checkpoint.head} base=${checkpoint.base} -->`);
+  const completedCheckpoint = status === 'Complete' && validSha(checkpoint?.head) && validSha(checkpoint?.base)
+    ? checkpoint : retainedCheckpoint;
+  if (validSha(completedCheckpoint?.head) && validSha(completedCheckpoint?.base)) {
+    lines.push('', `${CHECKPOINT_PREFIX} ${completedCheckpoint.head} base=${completedCheckpoint.base} -->`);
   }
   return lines.join('\n');
 };
@@ -496,9 +498,8 @@ export const filterIncrementalByBody = (comments, existing) =>
       && String(previous.body || '').trim() === String(comment.body || '').trim(),
   ));
 
-// Decide whether this run may advance the cross-push checkpoint. Only a run
-// that reviewed everything it selected may: any failed item or a partial status
-// means the next push must re-review the full range.
+// Only a fully covered run may advance the cross-push checkpoint. Failed or
+// partial work can retain an earlier owned checkpoint, never advance it.
 export const checkpointFrom = (data, env = process.env) => {
   if (reportStatus(data) !== 'Complete' || String(env.OCR_CHECKPOINT || 'true') === 'false') return null;
   if (!validSha(env.OCR_REVIEWED_HEAD) || !validSha(env.OCR_BASE_SHA)) return null;
@@ -783,17 +784,17 @@ export async function main() {
   const publicationIncomplete = failed.length > 0 || publicationWarnings.length > 0;
   // Re-read: another job may have created the summary. Failed discovery must
   // not create a duplicate. Only an owned, current checkpoint may be retained
-  // when publication fails; core failure still clears it.
+  // when publication or the current review fails. It never advances failed work.
   const current = await findSticky(api, provider, token, repo, pr);
   const priorCheckpoint = /^<!-- ocr-checkpoint: ([0-9a-f]{7,40}) base=([0-9a-f]{7,40}) -->$/im
     .exec(String(current?.body || ''));
-  const checkpoint = !publicationIncomplete ? checkpointFrom(data)
-    : reportStatus(data) === 'Complete' && priorCheckpoint
-      ? { head: priorCheckpoint[1], base: priorCheckpoint[2] } : null;
+  const checkpoint = !publicationIncomplete ? checkpointFrom(data) : null;
+  const retainedCheckpoint = priorCheckpoint
+    ? { head: priorCheckpoint[1], base: priorCheckpoint[2] } : null;
 
   const summaryBody = buildSummary({
     data, posted, total: admitted.length, admitted, suppressed, excluded, duplicates,
-    failed, deferred, checkpoint, round, nitsSummaryOnly, context: process.env, publicationWarnings, style,
+    failed, deferred, checkpoint, retainedCheckpoint, round, nitsSummaryOnly, context: process.env, publicationWarnings, style,
   });
   const written = await writeSticky(api, provider, token, repo, pr, current, summaryBody);
   sticky = current || written;

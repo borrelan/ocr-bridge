@@ -12,10 +12,10 @@ FROM node:24.22.1-trixie-slim
 ARG OCR_VERSION=1.14.11
 ARG MIN_GIT_VERSION=2.41
 
-# Only git + CA roots are needed on top of the Node base: the CLI is an npm
-# launcher for a static binary, and `git` supplies the diff.
+# Git supplies the diff and util-linux supplies the shared cache lock. The CLI
+# is an npm launcher for a static binary.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates \
+ && apt-get install -y --no-install-recommends git ca-certificates util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 RUN dpkg --compare-versions "$(git --version | awk '{print $3}')" ge "${MIN_GIT_VERSION}" \

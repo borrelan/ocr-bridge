@@ -21,7 +21,7 @@ export const apiRequest = async (api, provider, token, path, opts = {}) => {
 };
 
 // Provider authority is parsed once for receiver admission and worker startup.
-export async function providerPullRequestState(api, provider, token, repo, pr) {
+export async function providerPullRequestState(api, provider, token, repo, pr, { includeHead = false } = {}) {
   if (!['github', 'gitea'].includes(provider) || typeof repo !== 'string'
     || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(repo)
     || !Number.isSafeInteger(pr) || pr < 1 || typeof token !== 'string' || !token) {
@@ -30,7 +30,11 @@ export async function providerPullRequestState(api, provider, token, repo, pr) {
   const pull = await apiRequest(api, provider, token, `/repos/${repo}/pulls/${pr}`,
     { signal: AbortSignal.timeout(10000), redirect: 'error' });
   if (!pull || !['open', 'closed'].includes(pull.state)) throw new Error('Unknown pull request state.');
-  return pull.state === 'closed' || pull.merged === true || Boolean(pull.merged_at) ? 'closed' : 'open';
+  const state = pull.state === 'closed' || pull.merged === true || Boolean(pull.merged_at) ? 'closed' : 'open';
+  if (!includeHead) return state;
+  if (state === 'closed') return { state, head: null };
+  if (typeof pull.head?.sha !== 'string' || !/^[a-f0-9]{40}$/i.test(pull.head.sha)) throw new Error('Unknown pull request head.');
+  return { state, head: pull.head.sha.toLowerCase() };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

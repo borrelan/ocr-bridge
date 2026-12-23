@@ -64,6 +64,37 @@ Kubernetes Secrets are mounted as env, not files, for the token.
 
 ## Review policy
 
+Docker workers reuse a bare Git object cache under
+`OCR_DATA_ROOT/cache/git/<sha256>`. The key binds the effective provider,
+scheme/authority and repository; credentials and review instructions are not
+cache identity. LocalRunner provisions one worker-owned NFS leaf and mounts only
+that leaf at its same absolute host/container path. `OCR_GIT_CACHE_DIR` is a
+reserved runtime value. Existing containers retain their original mounts during
+recovery; Kubernetes and direct workers without this value use the cold path.
+
+The existing worker Git bootstrap holds a per-repository kernel `flock` through
+bare initialization, fresh remote fetch, exact-head verification, retained-ref
+pinning and shared-clone setup. It releases the lock before review. The checkout
+has its own `.git`, refs, HEAD and index; only objects are borrowed. Both base
+and head, plus borrowed checkpoint commits, have stable retained refs. Automatic
+GC/maintenance and eviction are disabled. Later maintenance must take that same
+lock and preserve every retained borrower's pins. A missing or unsafe cache,
+unexpected origin/configuration or failed remote fetch fails the job; cached
+objects never authorize a stale head or replace the PR-open/range/policy checks.
+
+This adds no project execution or model file-write tool. The cache writer is the
+trusted Git bootstrap, and no sibling cache or Docker socket is mounted. Shared
+worktrees would couple administrative paths across `/workspace/repo` mounts;
+independent shared clones avoid that coupling. Separate preparation containers
+would add a second recovery lifecycle without an additional untrusted writer.
+
+Retained checkout consumers also depend on these objects. A trusted collector
+must validate the expected alternate and mount the same single cache leaf
+read-only at the same absolute path before native Git export. It must never
+derive host mounts from arbitrary repository alternates. Analyzer sandboxes get
+the exported source, without a cache mount. Cache storage is not analyzer or
+review evidence; measured network/write/latency benefits require separate proof.
+
 Mirrors PR-Agent so both can be compared:
 
 - **Rules from the base ref.** `.opencodereview/rule.json` is read from the
@@ -88,7 +119,13 @@ Mirrors PR-Agent so both can be compared:
 - **Checkpoints.** A fully covered run records
   `<!-- ocr-checkpoint: <head> base=<sha> -->` in the summary; the next push
   reviews `<checkpoint>..<head>` when the base is unchanged and the checkpoint
-  is an ancestor, and the full range otherwise.
+  is an ancestor, and the full range otherwise. An applicable full-only
+  evidence bundle requires the full range. An incomplete review keeps the
+  previous owned checkpoint without advancing it.
+- **Docker supersession.** Verify the current provider head before admission
+  and launch. Save a new automatic request before cancelling automatic work
+  on prior heads. Manual requests retain their own instruction and are
+  checked for stale heads at launch and recovery.
 - **Routing.** `OCR_ROUTE_SEVERITY_BELOW` / `OCR_ROUTE_CATEGORIES` move
   findings into the summary instead of opening threads; findings with no
   severity or category are never routed.

@@ -240,25 +240,27 @@ export async function providerFetch(cfg, provider, token, path, opts = {}) {
 }
 
 /** Current provider authority, shared by close admission and launch/recovery. */
-export async function pullRequestState({ provider, repo, pr }, cfg = config(), token) {
+export async function pullRequestState({ provider, repo, pr }, cfg = config(), token, options) {
   if (!['github', 'gitea'].includes(provider) || !repositoryAllowed(repo, cfg)
     || !Number.isSafeInteger(pr) || pr < 1) {
     throw Object.assign(new Error('Invalid pull request identity'), { code: 'invalid_pr_identity' });
   }
   try {
     token ||= provider === 'gitea' ? cfg.giteaToken : await installationToken(repo, cfg);
-    return await providerPullRequestState(provider === 'gitea' ? cfg.giteaApiUrl : cfg.gh, provider, token, repo, pr);
+    return await providerPullRequestState(provider === 'gitea' ? cfg.giteaApiUrl : cfg.gh, provider, token, repo, pr, options);
   } catch (cause) {
     throw Object.assign(new Error('Pull request state unavailable', { cause }), { code: 'pr_state_unavailable' });
   }
 }
 
-export async function checkJobOpen(job, cfg = config(), token) {
+export async function checkJobOpen(job, cfg = config(), token, options) {
   const providers = job.env.filter(item => item.name === 'GIT_PROVIDER');
   const provider = providers.length === 0 ? 'github' : providers.length === 1 ? providers[0].value : undefined;
-  if (await pullRequestState({ provider, repo: job.repo, pr: job.pr }, cfg, token) === 'closed') {
+  const current = await pullRequestState({ provider, repo: job.repo, pr: job.pr }, cfg, token, options);
+  if (current === 'closed' || current?.state === 'closed') {
     throw Object.assign(new Error('Pull request closed'), { code: 'pr_closed' });
   }
+  return current;
 }
 
 // Gitea has no author_association. Treat the repo owner and anyone with write
@@ -310,7 +312,9 @@ export function buildReviewJob({
     || typeof base !== 'string' || !base || base.length > 255 || /[\x00-\x20\x7f]/.test(base)) {
     throw new Error('Invalid review repository, pull request, commit or base ref');
   }
-  const digest = crypto.createHash('sha256').update(`${repo}#${pr}:${base}:${head}`).digest('hex').slice(0, 24);
+  const identity = cfg.runner === 'docker' ? JSON.stringify([provider, repo.toLowerCase(), pr, base, head.toLowerCase(), manual ? instruction || '' : null])
+    : `${repo}#${pr}:${base}:${head}`;
+  const digest = crypto.createHash('sha256').update(identity).digest('hex').slice(0, 24);
   const stem = `ocr-${slug(repo).slice(0, 20)}-${pr}-${digest}`;
   const name = (manual ? `${stem}-${now.toString(36)}` : stem).slice(0, 63);
 
@@ -510,6 +514,7 @@ async function createJob(args, runner) {
     if (result.created) metrics.jobsCreated += 1;
     return result;
   } catch (err) {
+    if (err.code === 'pr_superseded') { metrics.ignored += 1; return { created: false, name: job.name }; }
     metrics.jobErrors += 1;
     throw err;
   }
@@ -592,7 +597,7 @@ async function handle(provider, event, payload, runner) {
         });
       } catch (error) { log('review acknowledgment failed', error.code || error.name || 'error'); }
     };
-    if (await runner.inFlight(repo, number, pr.head.sha)) {
+    if (await runner.inFlight(repo, number, pr.head.sha, { provider, manual: true, instruction: parsed.instruction || '' })) {
       metrics.ignored += 1;
       log('review already running for', repo, `#${number}`, pr.head.sha.slice(0, 7));
       await acknowledge();
@@ -800,7 +805,8 @@ export async function createRunner(cfg = config()) {
     deadlineSeconds: cfg.deadlineSeconds,
     uid: Number(process.env.OCR_WORKER_UID || 1000), gid: Number(process.env.OCR_WORKER_GID || 1000),
     resolveEnv: resolveJobEnv,
-    checkJob: job => checkJobOpen(job),
+    verifyHead: true,
+    checkJob: job => checkJobOpen(job, config(), undefined, { includeHead: true }),
   });
 }
 

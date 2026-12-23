@@ -9,13 +9,14 @@ import { StringDecoder } from 'node:string_decoder';
 
 /** @typedef {{name:string, repo:string, pr:number, head:string, env:Array<{name:string,value:string}>}} Job */
 const ACTIVE = new Set(['queued', 'running', 'ambiguous']);
+const CANCEL_REASONS = new Set(['pr_closed', 'pr_superseded']);
 const STATUSES = new Set([...ACTIVE, 'succeeded', 'failed']);
 const LOG_LIMIT = 8 * 1024 * 1024;
 const META_LIMIT = 128 * 1024;
 const SECRET = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIALS?|API_KEY|ACCESS_KEY)(?:$|_)/i;
 const FIXED = { HOME: '/tmp/ocr-home', OCR_HOME: '/tmp/ocr-home', OCR_TMPDIR: '/tmp',
   TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '', OCR_JOB_NAME: '', OCR_JOB_STARTED_AT: '',
-  OCR_PUBLICATION_SERIALIZED: '' };
+  OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '' };
 const plain = v => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 const validJobName = name => typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(name);
 const validRef = v => typeof v === 'string' && v.length > 0 && v.length <= 1024
@@ -55,7 +56,23 @@ function validateJob(input) {
 }
 
 const jobProvider = job => job.env.find(item => item.name === 'GIT_PROVIDER')?.value ?? 'github';
-const sameHead = (a, b) => a.repo === b.repo && a.pr === b.pr && a.head.toLowerCase() === b.head.toLowerCase();
+const samePR = (a, b) => jobProvider(a) === jobProvider(b) && a.repo.toLowerCase() === b.repo.toLowerCase() && a.pr === b.pr;
+const sameHead = (a, b) => samePR(a, b) && a.head.toLowerCase() === b.head.toLowerCase();
+const manualJob = job => job.env.some(item => item.name === 'OCR_MANUAL_REVIEW' && item.value === 'true');
+const instruction = job => job.env.find(item => item.name === 'OCR_INSTRUCTION')?.value || '';
+const sameRequest = (a, b) => sameHead(a, b) && instruction(a) === instruction(b);
+
+function repositoryCacheKey(job, dynamic) {
+  const env = { ...Object.fromEntries(job.env.map(item => [item.name, item.value])), ...dynamic };
+  const provider = env.GIT_PROVIDER === 'gitea' ? 'gitea' : 'github';
+  const scheme = env.GIT_SCHEME || (provider === 'gitea' ? 'http' : 'https');
+  const host = env.GIT_HOST || (provider === 'github' ? 'github.com' : '');
+  let authority;
+  try { authority = new URL(`${scheme}://${host}`); } catch { throw fault('invalid_cache_identity'); }
+  if (!['http', 'https'].includes(scheme) || !host || authority.username || authority.password
+    || authority.pathname !== '/' || authority.search || authority.hash) throw fault('invalid_cache_identity');
+  return createHash('sha256').update(JSON.stringify([1, provider, authority.origin, job.repo.toLowerCase()])).digest('hex');
+}
 
 export class LocalRunner {
   /**
@@ -65,11 +82,11 @@ export class LocalRunner {
    * execFile/spawn follow node:child_process callback/process conventions.
    * @param {{root:string, image:string, docker?:string, maxRunning?:number,
    * maxQueued?:number, deadlineSeconds?:number, resolveEnv:(job:Job)=>Promise<Record<string,string>>,
-   * requireNfs?:boolean, uid?:number, gid?:number, checkJob?:(job:Job)=>Promise<void>,
+   * requireNfs?:boolean, uid?:number, gid?:number, verifyHead?:boolean, checkJob?:(job:Job)=>Promise<void|{state:string,head:string}>,
    * execFile?:typeof nativeExecFile, spawn?:typeof nativeSpawn}} options
    */
   constructor({ root, image, docker = 'docker', maxRunning = 1, maxQueued = 20,
-    deadlineSeconds = 3600, resolveEnv, checkJob = async () => {}, requireNfs = true, uid = 1000, gid = 1000,
+    deadlineSeconds = 3600, resolveEnv, checkJob = async () => {}, verifyHead = false, requireNfs = true, uid = 1000, gid = 1000,
     execFile = nativeExecFile, spawn = nativeSpawn }) {
     if (typeof root !== 'string' || !path.isAbsolute(root) || /[,\x00-\x1f]/.test(root)
       || typeof image !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}$/.test(image)
@@ -78,10 +95,10 @@ export class LocalRunner {
       || !Number.isSafeInteger(maxQueued) || maxQueued < 1 || maxQueued > 10000
       || !Number.isFinite(deadlineSeconds) || deadlineSeconds <= 0 || deadlineSeconds > 604800
       || ![uid, gid].every(v => Number.isSafeInteger(v) && v > 0)
-      || typeof checkJob !== 'function' || typeof resolveEnv !== 'function' || typeof requireNfs !== 'boolean'
+      || typeof checkJob !== 'function' || typeof verifyHead !== 'boolean' || typeof resolveEnv !== 'function' || typeof requireNfs !== 'boolean'
       || typeof execFile !== 'function' || typeof spawn !== 'function') throw fault('invalid_config', 'invalid runner configuration');
     Object.assign(this, { root: path.resolve(root), image, docker, maxRunning, maxQueued,
-      deadlineSeconds, resolveEnv, checkJob, requireNfs, uid, gid, execFile, spawn });
+      deadlineSeconds, resolveEnv, checkJob, verifyHead, requireNfs, uid, gid, execFile, spawn });
     this.records = new Map(); this.workers = new Map(); this.serial = Promise.resolve();
     this.closing = false; this.ready = false;
   }
@@ -101,7 +118,7 @@ export class LocalRunner {
     this.lockPath = path.join(this.realRoot, 'state/runner.lock');
     await this._acquireLock();
     try {
-      for (const dir of ['state/jobs', 'workspaces', 'tmp', 'results']) await this._directory(dir);
+      for (const dir of ['state/jobs', 'workspaces', 'tmp', 'results', 'cache']) await this._directory(dir);
       const dir = await fs.opendir(path.join(this.realRoot, 'state/jobs'));
       for await (const entry of dir) {
         if (!entry.name.endsWith('.json')) continue; // interrupted atomic temp writes are never queue entries
@@ -111,7 +128,7 @@ export class LocalRunner {
         const record = JSON.parse(await fs.readFile(file, 'utf8'));
         const job = validateJob(record.job);
         if (entry.name !== job.name + '.json' || record.version !== 1 || !STATUSES.has(record.status)
-          || (record.cancelReason !== undefined && record.cancelReason !== 'pr_closed')
+          || (record.cancelReason !== undefined && !CANCEL_REASONS.has(record.cancelReason))
           || !Number.isFinite(Date.parse(record.createdAt))
           || (record.status === 'running' && (!Number.isFinite(Date.parse(record.startedAt)) || typeof record.runId !== 'string'))
           || (record.runId && record.containerName !== 'ocrjob-' + job.name)) throw fault('invalid_state', 'invalid durable job record');
@@ -122,25 +139,26 @@ export class LocalRunner {
       const checked = new Map();
       for (const record of this.records.values()) {
         if (!['queued', 'running'].includes(record.status) || record.cancelReason) continue;
-        const key = JSON.stringify([jobProvider(record.job), record.job.repo.toLowerCase(), record.job.pr]);
+        const key = JSON.stringify([jobProvider(record.job), record.job.repo.toLowerCase(), record.job.pr, this.verifyHead ? record.job.head : null]);
         if (!checked.has(key)) {
-          try { await this.checkJob(structuredClone(record.job)); checked.set(key, false); }
+          try { await this._checkJob(record.job); checked.set(key, null); }
           catch (error) {
-            if (error.code !== 'pr_closed') throw fault('job_preflight_failed');
-            checked.set(key, true);
+            if (!CANCEL_REASONS.has(error.code)) throw fault('job_preflight_failed');
+            checked.set(key, error.code);
           }
         }
+        if (checked.get(key) === 'pr_superseded' && record.status === 'running' && manualJob(record.job)) continue;
         if (checked.get(key)) {
           await this._exclusive(async () => {
-            await this._save({ ...record, cancelReason: 'pr_closed' });
-            record.cancelReason = 'pr_closed';
+            await this._save({ ...record, cancelReason: checked.get(key) });
+            record.cancelReason = checked.get(key);
           });
         }
       }
       await this._exclusive(async () => {
         for (const record of this.records.values()) {
           if (record.status === 'queued' && record.cancelReason && !record.runId)
-            await this._finishUnderLock(record, 'failed', 'pr_closed');
+            await this._finishUnderLock(record, 'failed', record.cancelReason);
         }
       });
       this.rootLabel = createHash('sha256').update(this.realRoot).digest('hex');
@@ -208,23 +226,53 @@ export class LocalRunner {
     return result;
   }
 
+  async _checkJob(job) {
+    const current = await this.checkJob(structuredClone(job));
+    if (!this.verifyHead) return;
+    if (current?.state === 'closed') throw fault('pr_closed');
+    if (current?.state !== 'open' || typeof current.head !== 'string' || !/^[a-f0-9]{40}$/i.test(current.head)) throw fault('job_preflight_failed');
+    if (current.head.toLowerCase() !== job.head) throw fault('pr_superseded');
+  }
+
   /** @param {Job} input @returns {Promise<{created:boolean,name:string}>} */
   async enqueue(input) {
-    const job = validateJob(input);
+    let job = validateJob(input);
     return this._exclusive(async () => {
       this._available(); await this._storage();
-      const existing = this.records.get(job.name);
-      if (existing) {
-        if (!sameHead(existing.job, job)) throw fault('name_collision', 'job name collision');
-        return { created: false, name: existing.job.name };
+      if (this.verifyHead) await this._checkJob(job);
+      const originalName = job.name;
+      const visited = new Set();
+      let selected = false;
+      // Every occupied generation belongs to a retained record. One extra
+      // candidate accounts for an original name already ending in its suffix.
+      for (let generation = 0; generation <= this.records.size + 1; generation++) {
+        const suffix = generation ? '-g' + generation : '';
+        const name = generation ? originalName.slice(0, 63 - suffix.length) + suffix : originalName;
+        if (visited.has(name)) continue;
+        visited.add(name);
+        const existing = this.records.get(name);
+        if (!existing) { job = { ...job, name }; selected = true; break; }
+        if (!sameRequest(existing.job, job)) throw fault('name_collision', 'job name collision');
+        if (existing.cancelReason !== 'pr_superseded') return { created: false, name: existing.job.name };
+        if (!this.verifyHead) throw fault('job_preflight_failed', 'current head verification required');
       }
-      const inflight = [...this.records.values()].find(r => ACTIVE.has(r.status) && sameHead(r.job, job));
+      if (!selected) throw fault('job_generation_limit');
+      const inflight = [...this.records.values()].find(r => ACTIVE.has(r.status) && !r.cancelReason && sameRequest(r.job, job));
       if (inflight) return { created: false, name: inflight.job.name };
-      if ([...this.records.values()].filter(r => r.status === 'queued').length >= this.maxQueued)
+      const superseded = this.verifyHead && !manualJob(job) ? [...this.records.values()].filter(r =>
+        ['queued', 'running'].includes(r.status) && !r.cancelReason && !manualJob(r.job) && samePR(r.job, job) && r.job.head !== job.head) : [];
+      if ([...this.records.values()].filter(r => r.status === 'queued' && !superseded.includes(r)).length >= this.maxQueued)
         throw fault('queue_full', 'job queue is full');
       const record = { version: 1, job, status: 'queued', createdAt: new Date().toISOString() };
       await this._save(record);
       this.records.set(job.name, record);
+      for (const previous of superseded) {
+        await this._save({ ...previous, cancelReason: 'pr_superseded' });
+        previous.cancelReason = 'pr_superseded';
+        const worker = this.workers.get(previous.job.name);
+        if (previous.status === 'queued' && !previous.runId && !worker) await this._finishUnderLock(previous, 'failed', 'pr_superseded');
+        else worker?.controller.abort();
+      }
       this._schedule();
       return { created: true, name: job.name };
     });
@@ -270,11 +318,13 @@ export class LocalRunner {
   }
 
   /** @param {string} repo @param {number} pr @param {string} head @returns {Promise<boolean>} */
-  async inFlight(repo, pr, head) {
+  async inFlight(repo, pr, head, request) {
     return this._exclusive(async () => {
       this._available(); await this._storage();
-      const identity = validateJob({ name: 'query', repo, pr, head, env: [] });
-      return [...this.records.values()].some(r => ACTIVE.has(r.status) && sameHead(r.job, identity));
+      const env = request ? [{ name: 'GIT_PROVIDER', value: request.provider },
+        ...(request.manual ? [{ name: 'OCR_MANUAL_REVIEW', value: 'true' }] : []), { name: 'OCR_INSTRUCTION', value: request.instruction || '' }] : [];
+      const identity = validateJob({ name: 'query', repo, pr, head, env });
+      return [...this.records.values()].some(r => ACTIVE.has(r.status) && !r.cancelReason && (request ? sameRequest(r.job, identity) : sameHead(r.job, identity)));
     });
   }
 
@@ -552,19 +602,25 @@ export class LocalRunner {
     try {
       await this._storage([path.join(this.realRoot, 'state/jobs')]);
       if (record.status === 'queued' && !record.cancelReason) {
-        try { await this.checkJob(structuredClone(record.job)); }
+        try { await this._checkJob(record.job); }
         catch (error) {
-          if (error.code !== 'pr_closed') throw fault('job_preflight_failed');
+          if (!CANCEL_REASONS.has(error.code)) throw fault('job_preflight_failed');
           await this._exclusive(async () => {
-            await this._save({ ...record, cancelReason: 'pr_closed' }); record.cancelReason = 'pr_closed';
+            await this._save({ ...record, cancelReason: error.code }); record.cancelReason = error.code;
           });
         }
       }
       await this.serial;
+      if (record.cleanupPending && !['queued', 'running'].includes(record.status)) {
+        container = await this._inspect(record);
+        if (!container) { record.cleanupPending = false; await this._save(record); return; }
+        if (container.state.Running) throw fault('termination_uncertain');
+        await this._finish(record, record.status, record.reason, container); return;
+      }
       if (record.cancelReason) {
-        if (!record.runId) { await this._finish(record, 'failed', 'pr_closed'); return; }
+        if (!record.runId) { await this._finish(record, 'failed', record.cancelReason); return; }
         container = await this._terminate(record);
-        await this._finish(record, 'failed', 'pr_closed', container); return;
+        await this._finish(record, 'failed', record.cancelReason, container); return;
       }
       if (recovering) {
         container = await this._inspect(record);
@@ -594,14 +650,25 @@ export class LocalRunner {
           || Object.entries(dynamic).some(([k,v]) => !/^[A-Z_][A-Z0-9_]{0,127}$/.test(k)
             || typeof v !== 'string' || v.length > 16384 || /[\r\n\0]/.test(v)
             || Object.hasOwn(FIXED, k) || ['REPO', 'PR_NUMBER', 'HEAD_SHA', 'OCR_POSTER'].includes(k))) throw fault('invalid_credentials');
+        const cacheKey = repositoryCacheKey(record.job, dynamic);
+        await this._directory('cache/git');
+        const cache = await this._directory('cache/git/' + cacheKey, true);
         const launch = await this._exclusive(async () => {
           if (record.cancelReason || signal.aborted || this.closing) return false;
+          if (this.verifyHead) {
+            try { await this._checkJob(record.job); }
+            catch (error) {
+              if (!CANCEL_REASONS.has(error.code)) throw error;
+              await this._save({ ...record, cancelReason: error.code }); record.cancelReason = error.code;
+              return false;
+            }
+          }
           await this._storage([path.join(this.realRoot, 'workspaces', record.job.name), path.join(this.realRoot, 'tmp', record.job.name)]);
           Object.assign(record, { status: 'running', runId: randomUUID(), containerName: 'ocrjob-' + record.job.name, startedAt: new Date().toISOString() });
           await this._save(record); return true;
         });
         if (!launch) {
-          if (record.cancelReason) await this._finish(record, 'failed', 'pr_closed');
+          if (record.cancelReason) await this._finish(record, 'failed', record.cancelReason);
           return;
         }
         const publicEnv = Object.fromEntries(record.job.env.map(e => [e.name, e.value]));
@@ -609,6 +676,7 @@ export class LocalRunner {
         Object.assign(publicEnv, FIXED, { REPO: record.job.repo, PR_NUMBER: String(record.job.pr), HEAD_SHA: record.job.head,
           OCR_JOB_NAME: record.job.name,
           OCR_JOB_STARTED_AT: String(Date.parse(record.startedAt)),
+          OCR_GIT_CACHE_DIR: cache,
           OCR_PUBLICATION_SERIALIZED: this.maxRunning === 1 ? '1' : '0',
           OCR_JOB_DEADLINE_AT: String(Date.parse(record.startedAt) + this.deadlineSeconds * 1000) });
         const args = ['create', '--name', record.containerName, '--log-driver=none', '--network=host', '--read-only',
@@ -616,10 +684,11 @@ export class LocalRunner {
           '--label', 'ocr-bridge.root=' + this.rootLabel, '--label', 'ocr-bridge.job=' + record.job.name, '--label', 'ocr-bridge.run=' + record.runId,
           '--mount', `type=bind,source=${path.join(this.realRoot, 'workspaces', record.job.name)},target=/workspace`,
           '--mount', `type=bind,source=${path.join(this.realRoot, 'tmp', record.job.name)},target=/tmp`, '--env-file', '/dev/stdin'];
+        args.push('--mount', `type=bind,source=${cache},target=${cache}`);
         for (const [key, value] of Object.entries(publicEnv)) args.push('--env', key + '=' + value);
         args.push(this.image);
         await this.serial;
-        if (record.cancelReason) { await this._finish(record, 'failed', 'pr_closed'); return; }
+        if (record.cancelReason) { await this._finish(record, 'failed', record.cancelReason); return; }
         await this._command(args, { input: Object.entries(dynamic).map(([k,v]) => k + '=' + v).join('\n') + '\n' });
         container = await this._inspect(record);
         if (!container) throw fault('container_missing');
