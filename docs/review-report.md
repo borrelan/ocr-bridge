@@ -162,7 +162,9 @@ requested `HEAD_SHA` alone cannot qualify the analysis. Missing, mismatched,
 failed or unsupported analysis produces a finite unavailable explanation.
 
 Analysis execution is labeled Complete or Partial independently of core
-coverage. A partial analysis stopped by `token_budget` explicitly says so;
+coverage. Native `completed` requires `submission_accepted: true`. Legacy
+`complete` remains supported. A model-declared partial report is labeled
+separately. A partial analysis stopped by `token_budget` explicitly says so.
 `declared_completion` cannot override `execution_status`. Analysis is escaped
 through the same control-marker-safe Markdown boundary as findings, limited to
 20,000 source characters, and explicitly marked when truncated. `analysis_raw`,

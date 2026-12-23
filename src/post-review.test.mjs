@@ -1064,6 +1064,11 @@ const analysisData = (meta = {}, extra = {}) => reportData([], {
 });
 
 test('actual OCR v2 Markdown analysis is bounded, safe and independently labeled', () => {
+  const native = { execution_status: 'completed', submission_accepted: true, declared_completion: 'partial' };
+  const current = renderReport(analysisData(native), { context: analysisContext });
+  assert.match(current, /Behavior walkthrough: \*\*Complete\*\*.*model declared partial/i);
+  assert.match(current, /\| Rejects \| Accepts \|/);
+  assert.doesNotMatch(current, /PRIVATE_|not provided/);
   const complete = renderReport(analysisData(), { context: analysisContext });
   assert.match(complete, /Behavior walkthrough: \*\*Complete\*\*/);
   assert.match(complete, /\| Rejects \| Accepts \|/);
@@ -1086,6 +1091,8 @@ test('unbound, failed and unrecognized analysis is withheld with a finite explan
     [analysisData(), {}], [analysisData(), { ...analysisContext, OCR_FROM_SHA: undefined }],
     [analysisData({ schema_version: 'unknown' }), analysisContext],
     [analysisData({ execution_status: 'failed' }), analysisContext],
+    [analysisData({ execution_status: 'completed', submission_accepted: false }), analysisContext],
+    [analysisData({ execution_status: 'completed', submission_accepted: true }), { ...analysisContext, OCR_FROM_SHA: 'a'.repeat(40) }],
     [analysisData({ execution_status: 'unknown' }), analysisContext],
     [analysisData({ comparison: { old: 'a'.repeat(40), head: 'c'.repeat(40) } }), analysisContext],
     [analysisData({ comparison: { old: 'd'.repeat(40), head: 'a'.repeat(40) } }), analysisContext],

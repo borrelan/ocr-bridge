@@ -254,10 +254,13 @@ const behaviorLines = (data, context) => {
     return unavailable('no qualified analysis was supplied');
   }
   if (meta.schema_version !== 'ocr.review-analysis/v2'
-      || !['complete', 'partial', 'failed'].includes(meta.execution_status)) {
+      || !['completed', 'complete', 'partial', 'failed'].includes(meta.execution_status)) {
     return unavailable('unsupported analysis contract');
   }
   if (meta.execution_status === 'failed') return unavailable('analysis execution failed');
+  if (meta.execution_status === 'completed' && meta.submission_accepted !== true) {
+    return unavailable('analysis submission was not accepted');
+  }
   const heads = [context.OCR_REVIEWED_HEAD, context.head, data.head_sha, data.context?.head]
     .filter((head) => head != null && head !== '');
   const fullSha = (value) => typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value);
@@ -266,9 +269,11 @@ const behaviorLines = (data, context) => {
       || !sameSha(context.OCR_FROM_SHA, meta.comparison?.old)) {
     return unavailable('analysis could not be bound to the reviewed commit range');
   }
-  const status = meta.execution_status === 'complete' ? 'Complete' : 'Partial';
-  return [`Behavior walkthrough: **${status}**${status === 'Partial' && meta.stop_reason === 'token_budget'
-    ? ' — token budget reached' : ''}.`, '', safeMarkdown(data.analysis.slice(0, MAX_ANALYSIS)),
+  const status = meta.execution_status === 'partial' ? 'Partial' : 'Complete';
+  let note = '';
+  if (status === 'Partial' && meta.stop_reason === 'token_budget') note = ' — token budget reached';
+  if (status === 'Complete' && meta.declared_completion === 'partial') note = ' — model declared partial';
+  return [`Behavior walkthrough: **${status}**${note}.`, '', safeMarkdown(data.analysis.slice(0, MAX_ANALYSIS)),
   ...(data.analysis.length > MAX_ANALYSIS ? ['', '_Analysis truncated at 20,000 characters._'] : [])];
 };
 
