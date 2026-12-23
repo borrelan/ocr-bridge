@@ -5,3 +5,10 @@ node_modules/
 secrets.yaml
 values.local.yaml
 .DS_Store
+
+.local/
+
+!.env.example
+
+__pycache__/
+*.py[cod]

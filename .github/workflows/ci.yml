@@ -12,5 +12,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: JavaScript, shell and Python syntax
+        run: npm run check
       - name: Unit tests
         run: npm test
+
+      - name: Publication guard
+        run: python3 scripts/check-publication.py
+      - name: Publication and deployment regressions
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v

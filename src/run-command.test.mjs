@@ -1,0 +1,59 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const command = new URL('./run-command.mjs', import.meta.url).pathname;
+const run = (args, env = {}) => spawnSync(process.execPath, [command, ...args], {
+  env: { ...process.env, OCR_JOB_DEADLINE_AT: '', ...env }, encoding: 'utf8', timeout: 25000,
+});
+
+test('command boundary preserves arguments and exit status without a deadline', () => {
+  const r = run([process.execPath, '-e', 'process.stdout.write(process.argv[1]);process.exitCode=7', '$(must-not-execute)']);
+  assert.equal(r.status, 7); assert.equal(r.stdout, '$(must-not-execute)');
+});
+
+test('expired or invalid budgets never start the command', () => {
+  for (const value of [String(Date.now() + 59000), 'not-a-deadline']) {
+    const r = run([process.execPath, '-e', 'console.log("must-not-start")'], { OCR_JOB_DEADLINE_AT: value });
+    assert.notEqual(r.status, 0); assert.equal(r.stdout, '');
+  }
+});
+
+test('budget expiry softly interrupts the launcher and preserves its native result', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-deadline-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const native = path.join(root, 'native.mjs');
+  fs.writeFileSync(native, 'import fs from "node:fs";process.on("SIGINT",()=>{fs.writeFileSync(process.argv[2],"native-partial");process.exit(1)});setInterval(()=>{},1000);');
+  const launcher = path.join(root, 'launcher.mjs');
+  fs.writeFileSync(launcher, 'import{spawn}from"node:child_process";const c=spawn(process.execPath,process.argv.slice(2),{stdio:"inherit"});process.on("SIGINT",()=>c.kill("SIGINT"));c.on("close",code=>process.exit(code??1));');
+  const output = path.join(root, 'result');
+  const r = run(['--interrupt', process.execPath, launcher, native, output], { OCR_JOB_DEADLINE_AT: String(Date.now() + 62000) });
+  assert.equal(r.status, 124, r.stderr); assert.equal(fs.readFileSync(output, 'utf8'), 'native-partial');
+});
+
+test('a launcher exit cannot leave its owned descendant running', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-descendant-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pidfile = path.join(root, 'pid');
+  const script = 'const{spawn}=require("node:child_process");const fs=require("node:fs");const c=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});fs.writeFileSync(process.argv[1],String(c.pid));c.unref();';
+  const r = run([process.execPath, '-e', script, pidfile]);
+  assert.equal(r.status, 0, r.stderr);
+  const pid = Number(fs.readFileSync(pidfile, 'utf8'));
+  // A reaped process or a terminated orphan awaiting PID1 both prove no live work.
+  try { assert.match(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'), /\) [ZX] /); }
+  catch (e) { if (e.code !== 'ENOENT') throw e; }
+});
+
+test('an unresponsive command is forcibly stopped within the publication reserve', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-unresponsive-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pidfile = path.join(root, 'pid');
+  const source = 'require("node:fs").writeFileSync(process.argv[1],String(process.pid));process.on("SIGINT",()=>{});setInterval(()=>{},1000);';
+  const r = run(['--interrupt', process.execPath, '-e', source, pidfile], { OCR_JOB_DEADLINE_AT: String(Date.now() + 61000) });
+  assert.equal(r.status, 124, r.stderr);
+  const pid = Number(fs.readFileSync(pidfile, 'utf8'));
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+});

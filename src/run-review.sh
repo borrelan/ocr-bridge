@@ -7,25 +7,73 @@
 #           OCR_LLM_TIMEOUT, OCR_CONCURRENCY, OCR_LANGUAGE, OCR_BACKGROUND,
 #           OCR_EFFORT, OCR_TASK_TIMEOUT, OCR_MAX_TOKENS_BUDGET, OCR_MAX_TOKENS,
 #           OCR_MAX_TOOLS, OCR_EXCLUDE, OCR_ROUTE_SEVERITY_BELOW, OCR_ROUTE_CATEGORIES,
+#           OCR_ANALYSIS, OCR_ANALYSIS_MAX_TOKENS_BUDGET,
 #           OCR_RESOLVE_OUTDATED, OCR_CHECKPOINT, CHECKPOINT_SHA, CHECKPOINT_BASE_SHA,
 #           OCR_SKIP_UNCHANGED_REBASE, OCR_SEVERITY_RUBRIC, OCR_NITS_FIRST_ROUND_ONLY,
 #           OCR_DEMOTE_UNQUOTED_IMPORTANT, OCR_TMPDIR, OCR_WORKDIR, OCR_POSTER.
-set -uo pipefail
+set -Eeuo pipefail
 
 log() { printf '[ocr-job] %s\n' "$*" >&2; }
 
+# Presentation is additive: preserve native output unless explicitly selected.
+for option in "$@"; do
+  case "$option" in
+    --extended) export OCR_REPORT_STYLE=extended ;;
+    --native) export OCR_REPORT_STYLE=native ;;
+    *) log 'unsupported option (use --extended or --native)'; exit 2 ;;
+  esac
+done
+export OCR_REPORT_STYLE="${OCR_REPORT_STYLE:-native}"
+case "$OCR_REPORT_STYLE" in
+  native) DEFAULT_ANALYSIS=false ;;
+  extended) DEFAULT_ANALYSIS=true ;;
+  *) log 'invalid OCR_REPORT_STYLE (use native or extended)'; exit 2 ;;
+esac
+
 : "${GIT_TOKEN:?}" "${REPO:?}" "${PR_NUMBER:?}" "${BASE_REF:?}" "${HEAD_SHA:?}"
 : "${OCR_LLM_URL:?}" "${OCR_LLM_MODEL:?}" "${OCR_LLM_TOKEN:?}"
+
+node "$(dirname "${BASH_SOURCE[0]}")/review-api.mjs" --check-open
 
 # Scratch paths. The defaults are the Job's; the overrides exist for
 # run-review.test.mjs, which runs this script against a local origin.
 TMPD="${OCR_TMPDIR:-/tmp}"
 POSTER="${OCR_POSTER:-/usr/local/bin/post-review.mjs}"
 export OCR_TMPDIR="$TMPD"
+COMMAND=(node "$(dirname "${BASH_SOURCE[0]}")/run-command.mjs")
+
+publish_failure() {
+  trap - ERR
+  local code="${1:-review_execution_failed}"
+  node - "$TMPD/result.json" "$code" <<'FAILURE'
+const fs = require('node:fs');
+fs.writeFileSync(process.argv[2], JSON.stringify({
+  status: 'failed', message: 'Review could not complete', comments: [],
+  warnings: [{ code: process.argv[3], message: process.argv[3] === 'review_deadline_exceeded'
+    ? 'The job budget expired before review completion.'
+    : 'Review execution failed; retained logs are available to the operator.' }],
+  manifest: { coverage: { failed: [] } },
+}));
+FAILURE
+  node "$POSTER" "$TMPD/result.json"
+  exit 1
+}
+
+MAIN_SHELL_PID=$BASHPID
+preparation_failed() {
+  local rc=$?
+  trap - ERR
+  if [ "$BASHPID" != "$MAIN_SHELL_PID" ]; then return "$rc"; fi
+  log 'review preparation failed'
+  if [ "$rc" = 124 ]; then publish_failure review_deadline_exceeded; fi
+  publish_failure review_preparation_failed
+}
+trap preparation_failed ERR
 
 # ocr config set writes under $HOME; keep it writable and ephemeral.
 export HOME="$TMPD/ocr-home"
-mkdir -p "$HOME/.opencodereview"
+export OCR_HOME="$HOME/.opencodereview"
+mkdir -p "$OCR_HOME"
 
 ocr config set llm.url "$OCR_LLM_URL"
 ocr config set llm.model "$OCR_LLM_MODEL"
@@ -33,6 +81,10 @@ ocr config set llm.use_anthropic "${OCR_USE_ANTHROPIC:-false}"
 ocr config set llm.protocol "${OCR_LLM_PROTOCOL:-openai}"
 ocr config set llm.auth_header "${OCR_LLM_AUTH_HEADER:-Authorization}"
 ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
+# Provider-specific headers are opt-in; OCR retains its own native User-Agent.
+if [ -n "${OCR_LLM_EXTRA_HEADERS:-}" ]; then
+  ocr config set llm.extra_headers "$OCR_LLM_EXTRA_HEADERS"
+fi
 ocr config set language "${OCR_LANGUAGE:-English}"
 if [ -n "${OCR_LLM_EXTRA_BODY:-}" ]; then
   ocr config set llm.extra_body "$OCR_LLM_EXTRA_BODY"
@@ -41,7 +93,7 @@ if [ -n "${OCR_LLM_TIMEOUT:-}" ]; then
   ocr config set llm.timeout_sec "$OCR_LLM_TIMEOUT"
 fi
 
-WORK="${OCR_WORKDIR:-/workspace}"
+WORK="${OCR_WORKDIR:-/workspace/repo}"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 cd "$WORK"
@@ -63,26 +115,157 @@ case "$PROVIDER" in
     ;;
 esac
 
-git config --global safe.directory '*'
-git init -q
-git remote add origin "${GIT_SCHEME}://${GIT_AUTH_USER}:${GIT_TOKEN}@${GIT_HOST}/${REPO}.git"
+git check-ref-format "refs/heads/${BASE_REF}" >/dev/null || exit 1
+export GIT_TERMINAL_PROMPT=0 GIT_AUTH_USER
+export GIT_ASKPASS="$TMPD/git-askpass.sh"
+cat > "$GIT_ASKPASS" <<'ASKPASS'
+#!/usr/bin/env bash
+case "$1" in *Username*) printf '%s' "$GIT_AUTH_USER" ;; *) printf '%s' "$GIT_TOKEN" ;; esac
+ASKPASS
+chmod 700 "$GIT_ASKPASS"
 
 log "provider ${PROVIDER} (${GIT_SCHEME}://${GIT_HOST})"
 log "fetching ${REPO} ${BASE_REF} and PR #${PR_NUMBER}"
-if ! git fetch -q --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"; then
-  log "failed to fetch base ref ${BASE_REF}"
-  exit 1
+
+CACHE_PROGRAM="$(cat <<'CACHE'
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const [operation, cache, work, origin, baseRef, pr, expectedHead, job, checkpoint] = process.argv.slice(1);
+const repository = path.join(cache, 'repo.git');
+const pinRoot = 'refs/heads/ocr-retained/' + job;
+const settings = ['-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=',
+  '-c', 'submodule.recurse=false', '-c', 'fetch.recurseSubmodules=false',
+  '-c', 'gc.auto=0', '-c', 'maintenance.auto=false'];
+// Git children retain the lock even if their bootstrap parent is interrupted.
+const stdio = ['pipe', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 9];
+function git(args, input, optional = false) {
+  const result = spawnSync('git', [...settings, ...args], { cwd: cache, encoding: 'utf8',
+    maxBuffer: 256 * 1024, stdio, input });
+  if (result.error || result.status !== 0) {
+    if (optional && !result.error) return null;
+    throw new Error('cache Git command failed');
+  }
+  return result.stdout.trim();
+}
+const bare = (args, input, optional) => git(['--git-dir=' + repository, ...args], input, optional);
+const checkout = (args, input) => git(['-C', work, ...args], input);
+function guard(file, directory, optional = false) {
+  let stat;
+  try { stat = fs.lstatSync(file); }
+  catch (error) { if (optional && error.code === 'ENOENT') return false; throw error; }
+  if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile())
+      || fs.realpathSync(file) !== file || (!directory && stat.nlink !== 1)) throw new Error('unsafe cache entry');
+  return true;
+}
+function commit(ref, optional = false) {
+  return bare(['rev-parse', '--verify', ref + '^{commit}'], undefined, optional);
+}
+function pin(entries) {
+  const updates = ['start'];
+  for (const [ref, oid] of entries) {
+    const prior = commit(ref, true);
+    if (prior && prior !== oid) throw new Error('retained cache identity changed');
+    updates.push((prior ? 'verify ' : 'create ') + ref + ' ' + oid);
+  }
+  updates.push('prepare', 'commit', '');
+  bare(['update-ref', '--stdin'], updates.join('\n'));
+}
+try {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(job) || !/^[0-9a-f]{40}$/.test(expectedHead)) throw new Error('invalid cache job');
+  guard(cache, true);
+  const url = new URL(origin);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('invalid cache origin');
+  url.pathname = url.pathname.toLowerCase();
+  const canonicalOrigin = url.href;
+  if (!guard(repository, true, true)) {
+    git(['init', '-q', '--bare', '--template=', repository]);
+    bare(['config', 'remote.origin.url', canonicalOrigin]);
+    bare(['config', 'gc.auto', '0']);
+    bare(['config', 'maintenance.auto', 'false']);
+  }
+  for (const entry of ['objects', 'refs', 'objects/info', 'objects/pack']) guard(path.join(repository, entry), true);
+  for (const entry of ['HEAD', 'config']) guard(path.join(repository, entry), false);
+  if (guard(path.join(repository, 'objects/info/alternates'), false, true)) throw new Error('cache may not borrow another store');
+  const allowed = { 'core.repositoryformatversion': ['0'], 'core.filemode': ['true', 'false'], 'core.bare': ['true'],
+    'gc.auto': ['0'], 'maintenance.auto': ['false'], 'remote.origin.url': [canonicalOrigin] };
+  const config = bare(['config', '--local', '--null', '--no-includes', '--list']);
+  const seen = new Set();
+  for (const entry of config.split('\0').filter(Boolean)) {
+    const split = entry.indexOf('\n'), key = entry.slice(0, split), value = entry.slice(split + 1);
+    if (seen.has(key) || !allowed[key]?.includes(value)) throw new Error('unexpected cache configuration');
+    seen.add(key);
+  }
+  for (const key of ['core.bare', 'gc.auto', 'maintenance.auto', 'remote.origin.url']) {
+    if (!seen.has(key)) throw new Error('incomplete cache configuration');
+  }
+  if (operation === 'bootstrap') {
+    bare(['fetch', '-q', '--atomic', '--no-tags', '--no-recurse-submodules', 'origin',
+      '+refs/heads/' + baseRef + ':refs/ocr/current/base', '+refs/pull/' + pr + '/head:refs/ocr/current/pr-' + pr]);
+    const base = commit('refs/ocr/current/base'), head = commit('refs/ocr/current/pr-' + pr);
+    if (head !== expectedHead) throw new Error('fresh PR head changed');
+    pin([[pinRoot + '/base', base], [pinRoot + '/head', head]]);
+    git(['clone', '-q', '--shared', '--no-checkout', '--no-tags', '--no-recurse-submodules', '--template=',
+      '--single-branch', '--branch', 'ocr-retained/' + job + '/head', repository, work]);
+    checkout(['remote', 'set-url', 'origin', origin]);
+    checkout(['config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*']);
+    checkout(['update-ref', '--stdin'], 'update refs/remotes/origin/' + baseRef + ' ' + base
+      + '\nupdate refs/remotes/origin/pr-' + pr + ' ' + head + '\n');
+    checkout(['checkout', '-q', '--detach', 'refs/remotes/origin/pr-' + pr]);
+  } else if (operation === 'checkpoint' && /^[0-9a-f]{7,40}$/.test(checkpoint)) {
+    let oid = commit(checkpoint, true);
+    if (!oid) {
+      bare(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', checkpoint]);
+      oid = commit(checkpoint);
+    }
+    pin([[pinRoot + '/checkpoint-' + oid, oid]]);
+    checkout(['update-ref', 'refs/ocr/checkpoints/' + oid, oid]);
+  } else throw new Error('invalid cache operation');
+} catch (error) {
+  console.error('[ocr-job] repository cache rejected: ' + error.message);
+  process.exit(1);
+}
+CACHE
+)"
+
+run_cached_git() {
+  "${COMMAND[@]}" bash --noprofile --norc -c 'exec 9<> "$1"; flock -x 9 || exit; shift; exec "$@"' \
+    ocr-cache "$OCR_GIT_CACHE_DIR/lock" node -e "$CACHE_PROGRAM" "$1" "$OCR_GIT_CACHE_DIR" "$WORK" \
+    "${GIT_SCHEME}://${GIT_HOST}/${REPO}.git" "$BASE_REF" "$PR_NUMBER" "$HEAD_SHA" "${OCR_JOB_NAME:-direct-${HEAD_SHA}}" "${2:-}"
+}
+
+if [ -n "${OCR_GIT_CACHE_DIR:-}" ]; then
+  if ! node - "$OCR_GIT_CACHE_DIR" <<'CACHE_PATH'
+const fs = require('node:fs'), path = require('node:path');
+try {
+  const directory = process.argv[2];
+  if (!path.isAbsolute(directory) || fs.realpathSync(directory) !== directory
+      || !fs.lstatSync(directory).isDirectory()) throw new Error('unsafe cache directory');
+  const fd = fs.openSync(path.join(directory, 'lock'), fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid()) throw new Error('unsafe cache lock');
+  } finally { fs.closeSync(fd); }
+} catch { console.error('[ocr-job] configured repository cache is missing or unsafe'); process.exit(1); }
+CACHE_PATH
+  then exit 1; fi
+  if ! run_cached_git bootstrap; then exit 1; fi
+else
+  git init -q
+  git remote add origin "${GIT_SCHEME}://${GIT_HOST}/${REPO}.git"
+  "${COMMAND[@]}" git fetch -q --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+  "${COMMAND[@]}" git fetch -q --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-${PR_NUMBER}"
+  "${COMMAND[@]}" git checkout -q "refs/remotes/origin/pr-${PR_NUMBER}"
 fi
-if ! git fetch -q --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-${PR_NUMBER}"; then
-  log "failed to fetch refs/pull/${PR_NUMBER}/head"
-  exit 1
-fi
-git checkout -q "refs/remotes/origin/pr-${PR_NUMBER}"
 
 BASE_SHA="$(git rev-parse "origin/${BASE_REF}")"
 REVIEWED_HEAD="$(git rev-parse "refs/remotes/origin/pr-${PR_NUMBER}")"
 export OCR_BASE_SHA="$BASE_SHA"
 export OCR_REVIEWED_HEAD="$REVIEWED_HEAD"
+if [ "$REVIEWED_HEAD" != "$HEAD_SHA" ]; then
+  log "PR head changed before this job started; refusing to publish a review for a different commit"
+  exit 1
+fi
 
 is_off() { case "${1:-}" in false|0|no|FALSE|False) return 0 ;; *) return 1 ;; esac; }
 
@@ -94,8 +277,13 @@ patch_id() {
 }
 
 ensure_commit() {
+  if [ -n "${OCR_GIT_CACHE_DIR:-}" ]; then
+    run_cached_git checkpoint "$1" || return 1
+    git cat-file -e "$1^{commit}" 2>/dev/null
+    return
+  fi
   git cat-file -e "$1^{commit}" 2>/dev/null \
-    || git fetch -q --no-tags origin "$1" >/dev/null 2>&1 || true
+    || "${COMMAND[@]}" git fetch -q --no-tags origin "$1" >/dev/null 2>&1 || true
   git cat-file -e "$1^{commit}" 2>/dev/null
 }
 
@@ -133,8 +321,10 @@ fi
 FROM_REF="origin/${BASE_REF}"
 if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
   && [ "$BASE_SHA" = "${CHECKPOINT_BASE_SHA}" ] && [ "$REVIEWED_HEAD" = "$HEAD_SHA" ]; then
-  if ! git cat-file -e "${CHECKPOINT_SHA}^{commit}" 2>/dev/null; then
-    git fetch -q --no-tags origin "${CHECKPOINT_SHA}" >/dev/null 2>&1 || true
+  if [ -n "${OCR_GIT_CACHE_DIR:-}" ]; then
+    ensure_commit "$CHECKPOINT_SHA" >/dev/null 2>&1 || true
+  elif ! git cat-file -e "${CHECKPOINT_SHA}^{commit}" 2>/dev/null; then
+    "${COMMAND[@]}" git fetch -q --no-tags origin "${CHECKPOINT_SHA}" >/dev/null 2>&1 || true
   fi
   if git cat-file -e "${CHECKPOINT_SHA}^{commit}" 2>/dev/null \
     && git merge-base --is-ancestor "${CHECKPOINT_SHA}" "$REVIEWED_HEAD" 2>/dev/null; then
@@ -144,6 +334,62 @@ if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
     log "checkpoint ${CHECKPOINT_SHA} unusable; reviewing the full range"
   fi
 fi
+
+# The trusted base tip owns policy/checkpoint eligibility; the merge-base owns
+# the exact comparison consumed by native OCR, evidence and publication.
+FULL_FROM_SHA="$("${COMMAND[@]}" git merge-base --end-of-options "$BASE_SHA" "$REVIEWED_HEAD")"
+EFFECTIVE_BASE="$("${COMMAND[@]}" git merge-base --end-of-options "$FROM_REF" "$REVIEWED_HEAD")"
+EVIDENCE_ARGS=()
+EVIDENCE_SELECTION="$(node - "$REPO" "$REVIEWED_HEAD" "$EFFECTIVE_BASE" "$FULL_FROM_SHA" <<'EVIDENCE'
+const fs = require('node:fs');
+const path = require('node:path');
+try {
+  const [repo, head, effective, full] = process.argv.slice(2);
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(repo)
+      || ![head, effective, full].every(value => /^[0-9a-f]{40}$/.test(value))) throw new Error('invalid evidence identity');
+  const root = process.env.OCR_EVIDENCE_ROOT ?? '/usr/local/share/ocr-bridge/evidence';
+  if (!path.isAbsolute(root) || /[\r\n\0]/.test(root)) throw new Error('invalid evidence root');
+  const [owner, name] = repo.toLowerCase().split('/');
+  const directory = path.join(root, owner, name);
+  for (const entry of [root, path.join(root, owner), directory]) {
+    let stat;
+    try { stat = fs.lstatSync(entry); }
+    catch (error) { if (error.code === 'ENOENT') process.exit(0); throw error; }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('unsafe evidence directory');
+  }
+  for (const [leaf, exact] of [[effective + '..' + head + '.json', true], [head + '.json', false]]) {
+    const file = path.join(directory, leaf);
+    let stat;
+    try { stat = fs.lstatSync(file); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error('unsafe evidence file');
+    let base = effective;
+    if (!exact && effective !== full) {
+      const bundle = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (![1, 2].includes(bundle.schema_version) || bundle.head_sha !== head
+          || ![effective, full].includes(bundle.base_sha)) throw new Error('mismatched evidence');
+      base = bundle.base_sha;
+    }
+    // Native OCR remains responsible for the full schema and exact endpoint validation.
+    process.stdout.write(file + '\n' + base);
+    break;
+  }
+} catch {
+  console.error('[ocr-job] trusted image evidence lookup failed');
+  process.exit(1);
+}
+EVIDENCE
+)"
+if [ -n "$EVIDENCE_SELECTION" ]; then
+  EVIDENCE_PATH="${EVIDENCE_SELECTION%$'\n'*}"
+  EFFECTIVE_BASE="${EVIDENCE_SELECTION##*$'\n'}"
+  EVIDENCE_ARGS=(--evidence "$EVIDENCE_PATH")
+  if [ "$EFFECTIVE_BASE" = "$FULL_FROM_SHA" ]; then FROM_REF="origin/${BASE_REF}"; fi
+fi
+export OCR_FROM_REF="$FROM_REF"
+export OCR_FROM_SHA="$EFFECTIVE_BASE"
+export OCR_REVIEW_MODE=full
+[ "$FROM_REF" = "${CHECKPOINT_SHA:-}" ] && export OCR_REVIEW_MODE=incremental
 
 log "reviewing ${REPO}#${PR_NUMBER} (${FROM_REF}...${HEAD_SHA})"
 
@@ -215,6 +461,16 @@ fs.writeFileSync(process.env.OCR_TMPDIR + "/rule.json", JSON.stringify(merged));
 '
 RULE_ARGS=(--rule "$TMPD/rule.json")
 
+# Keep policy identity separate from prior-finding context. The latter changes
+# every run and must not masquerade as a changed review policy.
+if [ "$PROVIDER" = github ] && [ -n "${OCR_JOB_STARTED_AT:-}" ]; then
+  node "$POSTER" --review-context "$TMPD/rule.json" > "$TMPD/review-context.json"
+  OCR_REVIEW_POLICY_SHA="$(node -e 'const fs=require("node:fs"); const v=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(!/^[a-f0-9]{64}$/.test(v.policySha))process.exit(1); process.stdout.write(v.policySha)' "$TMPD/review-context.json")"
+else
+  OCR_REVIEW_POLICY_SHA="$(node -e 'const fs=require("node:fs"),c=require("node:crypto"); process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$TMPD/rule.json")"
+fi
+export OCR_REVIEW_POLICY_SHA
+
 # Requirement/business context (PR title + description) goes through
 # `--background`, which OCR injects into the plan and main prompts. The receiver
 # already trims it to the recommended 2000 characters; clamp again here so a
@@ -228,6 +484,11 @@ fi
 # defaults still apply otherwise (effort=medium, task timeout=15 min scaled by
 # effort, no token budget, template tool-round cap).
 TUNING_ARGS=()
+if [ "${OCR_ANALYSIS:-$DEFAULT_ANALYSIS}" = true ]; then
+  TUNING_ARGS+=(--analysis)
+  [ -n "${OCR_ANALYSIS_MAX_TOKENS_BUDGET:-}" ] \
+    && TUNING_ARGS+=(--analysis-max-tokens-budget "${OCR_ANALYSIS_MAX_TOKENS_BUDGET}")
+fi
 [ -n "${OCR_EFFORT:-}" ] && TUNING_ARGS+=(--effort "${OCR_EFFORT}")
 [ -n "${OCR_TASK_TIMEOUT:-}" ] && TUNING_ARGS+=(--timeout "${OCR_TASK_TIMEOUT}")
 [ -n "${OCR_MAX_TOKENS_BUDGET:-}" ] && TUNING_ARGS+=(--max-tokens-budget "${OCR_MAX_TOKENS_BUDGET}")
@@ -235,24 +496,26 @@ TUNING_ARGS=()
 [ -n "${OCR_MAX_TOOLS:-}" ] && TUNING_ARGS+=(--max-tools "${OCR_MAX_TOOLS}")
 
 do_review() {
-  ocr review \
-    --from "${FROM_REF}" \
+  "${COMMAND[@]}" --interrupt ocr review \
+    --from "${OCR_FROM_SHA}" \
     --to "origin/pr-${PR_NUMBER}" \
     --format json \
     --audience agent \
     --output "$TMPD/result.json" \
     --concurrency "${OCR_CONCURRENCY:-8}" \
+    "${EVIDENCE_ARGS[@]}" \
     "${TUNING_ARGS[@]}" \
     "${BACKGROUND_ARGS[@]}" \
     "${RULE_ARGS[@]}" \
     >"$TMPD/ocr.stdout" 2>"$TMPD/ocr.stderr"
 }
 
+trap - ERR
 set +e
 do_review
 rc=$?
 if [ "${rc}" -ne 0 ] || [ ! -s "$TMPD/result.json" ]; then
-  if [ -n "${OCR_LLM_FALLBACK_MODEL:-}" ]; then
+  if [ -n "${OCR_LLM_FALLBACK_MODEL:-}" ] && [ "$rc" != 124 ] && [ "$rc" != 130 ] && [ "$rc" != 137 ] && [ "$rc" != 143 ]; then
     log "primary review failed (rc=${rc}); retrying with ${OCR_LLM_FALLBACK_MODEL}"
     ocr config set llm.model "${OCR_LLM_FALLBACK_MODEL}"
     do_review
@@ -263,10 +526,12 @@ set -e
 
 tail -n 40 "$TMPD/ocr.stderr" >&2 || true
 
-if [ ! -s "$TMPD/result.json" ]; then
+if ! node -e 'try { const v=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(!v || typeof v!=="object" || Array.isArray(v)) process.exit(1); } catch { process.exit(1); }' "$TMPD/result.json"; then
   log "no result JSON produced (ocr rc=${rc})"
-  exit "${rc:-1}"
+  if [ "$rc" = 124 ]; then publish_failure review_deadline_exceeded; fi
+  publish_failure review_execution_failed
 fi
 
 log "posting review (ocr rc=${rc})"
 node "$POSTER" "$TMPD/result.json"
+exit "$rc"

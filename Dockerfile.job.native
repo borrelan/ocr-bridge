@@ -1,0 +1,16 @@
+# Build only from a narrow private context containing these qualified inputs.
+# Require docker build --network none --pull=false with explicit BASE_JOB_IMAGE.
+ARG BASE_JOB_IMAGE
+FROM ${BASE_JOB_IMAGE}
+
+# The inherited npm launcher may be a symlink into its package tree.
+RUN rm -f /usr/local/bin/ocr
+COPY native/opencodereview /usr/local/bin/ocr
+COPY src/run-review.sh /usr/local/bin/run-review.sh
+COPY src/post-review.mjs src/github-review-lifecycle.mjs src/review-api.mjs /usr/local/bin/
+COPY evidence/ /usr/local/share/ocr-bridge/evidence/
+ENV OCR_NO_UPDATE=1 OCR_EVIDENCE_ROOT=/usr/local/share/ocr-bridge/evidence
+RUN chmod 0755 /usr/local/bin/ocr /usr/local/bin/run-review.sh \
+ && chmod -R a=rX /usr/local/share/ocr-bridge/evidence \
+ && flock --version \
+ && /usr/local/bin/ocr --version

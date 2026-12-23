@@ -9,13 +9,13 @@
 # git again.
 FROM node:24.22.1-trixie-slim
 
-ARG OCR_VERSION=1.14.3
+ARG OCR_VERSION=1.14.11
 ARG MIN_GIT_VERSION=2.41
 
-# Only git + CA roots are needed on top of the Node base: the CLI is an npm
-# launcher for a static binary, and `git` supplies the diff.
+# Git supplies the diff and util-linux supplies the shared cache lock. The CLI
+# is an npm launcher for a static binary.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates \
+ && apt-get install -y --no-install-recommends git ca-certificates util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 RUN dpkg --compare-versions "$(git --version | awk '{print $3}')" ge "${MIN_GIT_VERSION}" \
@@ -27,7 +27,10 @@ RUN npm install -g --no-audit --no-fund "@alibaba-group/open-code-review@${OCR_V
 ENV OCR_NO_UPDATE=1
 
 COPY src/run-review.sh /usr/local/bin/run-review.sh
+COPY src/run-command.mjs /usr/local/bin/run-command.mjs
 COPY src/post-review.mjs /usr/local/bin/post-review.mjs
+COPY src/comment-identity.mjs /usr/local/bin/comment-identity.mjs
+COPY src/review-api.mjs src/review-coverage.mjs src/review-lifecycle.mjs src/github-review-lifecycle.mjs src/review-context.mjs src/review-threads.mjs /usr/local/bin/
 RUN chmod +x /usr/local/bin/run-review.sh
 
 # Optional stopgap, off by default: install git-shim.sh as /usr/local/bin/git

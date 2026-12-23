@@ -1,0 +1,28 @@
+[Unit]
+Description=GitReview webhook receiver and bounded OCR dispatcher
+After=network-online.target remote-fs.target docker.service
+Requires=docker.service
+RequiresMountsFor=@DATA_ROOT@ @SOURCE_ROOT@
+
+[Service]
+Type=simple
+EnvironmentFile=@SOURCE_ROOT@/.env.local
+Environment=OCR_RUNNER=docker
+Environment=PATH=@DOCKER_BUNDLE@/bin:@INSTALL_PREFIX@:/usr/bin:/bin
+ExecStart=@INSTALL_PREFIX@/node @SOURCE_ROOT@/src/receiver.mjs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+MemoryMax=512M
+TasksMax=128
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=@DATA_ROOT@ /run/docker.sock
+ProtectHome=yes
+StandardOutput=append:@DATA_ROOT@/receiver.log
+StandardError=append:@DATA_ROOT@/receiver.log
+
+[Install]
+WantedBy=multi-user.target

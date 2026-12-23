@@ -2,7 +2,19 @@
 
 A small, self-hosted bridge that runs
 [OpenCodeReview](https://github.com/alibaba/open-code-review) on pull requests
-as **ephemeral Kubernetes Jobs**.
+as **ephemeral Kubernetes Jobs**, with optional **local Docker jobs** for hosts
+without a cluster. Kubernetes remains the default; existing Helm deployments
+keep their Job, service-account and Secret configuration.
+
+This fork is based on [hybridindie/ocr-bridge](https://github.com/hybridindie/ocr-bridge)
+at `6f963eb136144263bf5529e685bf7473766c3119`. Docker is an additive backend,
+selected explicitly with `OCR_RUNNER=docker`. See [local deployment](docs/local-deployment.md)
+and optional [extended review reports](docs/review-report.md). Native reporting
+remains the default; select `OCR_REPORT_STYLE=extended` or worker `--extended`
+for the richer report. Installation settings and credentials
+belong outside version control; only generic examples are published.
+
+The single-worker Docker path maintains [one evolving GitHub review report](docs/review-report.md#evolving-github-reviews), updating existing finding threads and tracking resolved/reopened findings without reposting the entire review on each push.
 
 It is a webhook receiver — not a GitHub Action — so it works with a **GitHub
 App** *or* **Gitea**, keeps long reviews off your CI runners, and talks to any
@@ -42,6 +54,7 @@ OpenAI-compatible LLM endpoint (vLLM, LiteLLM, MLflow AI Gateway, Ollama Cloud,
 ## Contents
 
 - [Quick start](#quick-start)
+- [Local Docker deployment](docs/local-deployment.md)
 - [GitHub App setup](docs/github-app.md)
 - [Gitea setup](docs/gitea.md)
 - [Configuration](#configuration)
@@ -52,18 +65,18 @@ OpenAI-compatible LLM endpoint (vLLM, LiteLLM, MLflow AI Gateway, Ollama Cloud,
 
 ## Quick start
 
-Requirements: Kubernetes, Helm 3, an OpenAI-compatible endpoint, and a Git host
+For the default Kubernetes backend: Kubernetes, Helm 3, an OpenAI-compatible endpoint, and a Git host
 webhook.
 
 ### 1. Build and publish the images
 
-Published defaults follow the chart version: `ocr-receiver:<chart>` and `ocr-job:<ocr-cli>-bridge<chart>` (for example `0.5.1` and `1.14.3-bridge0.5.1`), so a public build never shares a tag with a private build pushed to the same registry. Build your own with the commands below and set `image.*.repository`/`tag`.
+Published upstream defaults follow the chart version: `ocr-receiver:<chart>` and `ocr-job:<ocr-cli>-bridge<chart>`. This fork's worker pins OCR 1.14.11; build your own images and set both `image.*.repository` and `image.*.tag` rather than assuming the upstream registry contains this fork.
 
 ```bash
 podman build -t ghcr.io/you/ocr-receiver:0.5.1 -f Dockerfile.receiver .
-podman build -t ghcr.io/you/ocr-job:1.14.3-bridge0.5.1 -f Dockerfile.job .
+podman build -t ghcr.io/you/ocr-job:1.14.11-bridge0.5.1 -f Dockerfile.job .
 podman push ghcr.io/you/ocr-receiver:0.5.1
-podman push ghcr.io/you/ocr-job:1.14.3-bridge0.5.1
+podman push ghcr.io/you/ocr-job:1.14.11-bridge0.5.1
 ```
 
 `ocr-job` pins the CLI (`ARG OCR_VERSION`); bump the tag with it. Add
@@ -136,6 +149,14 @@ Comment on the PR:
 | `@open-code-review` | mention form |
 | `/review focus on auth` | add a one-off instruction rule |
 
+Accepted GitHub review commands receive an 👀 reaction after durable admission.
+This acknowledges queued or already-running work; it is not a completed review.
+The existing job deadline also bounds Git preparation and native OCR execution,
+reserving the final minute for graceful result flushing and publication. Expired
+or failed work publishes its retained partial/error result when the provider is
+reachable, without advancing a completion checkpoint. The outer runtime deadline
+remains the final containment boundary.
+
 GitHub gates commands on `OWNER`/`MEMBER`/`COLLABORATOR`
 (`policy.allowedAssociations`). Gitea has no `author_association`, so the
 receiver checks the collaborator permission API and accepts owner/admin/write.
@@ -164,6 +185,8 @@ pod's environment.
 | `policy.taskTimeout` | `OCR_TASK_TIMEOUT` | CLI (15, scaled by effort) | `--timeout`, minutes per subtask |
 | `policy.maxTokens` | `OCR_MAX_TOKENS` | CLI (200k) | `--max-tokens`, prompt ceiling per subtask; keep it below the model's context |
 | `policy.maxTokensBudget` | `OCR_MAX_TOKENS_BUDGET` | — (unlimited) | `--max-tokens-budget`, total tokens per review; a runaway guard |
+| — | `OCR_ANALYSIS` | `false` (native), `true` (extended) | include the native peer behavior/impact analysis |
+| — | `OCR_ANALYSIS_MAX_TOKENS_BUDGET` | — (unlimited) | `--analysis-max-tokens-budget`, total tokens for analysis only |
 | `policy.maxTools` | `OCR_MAX_TOOLS` | CLI | `--max-tools`, tool-call rounds per subtask |
 | `policy.checkpoint` | `OCR_CHECKPOINT` | `true` | review `<checkpoint>..<head>` on later pushes ([below](#cross-push-checkpoints)) |
 | `policy.resolveOutdated` | `OCR_RESOLVE_OUTDATED` | `report` | `false` \| `report` \| `true`; GitHub only |
@@ -182,6 +205,15 @@ keeps the CLI default. Per-repository rules, `include` and `exclude` belong in
 `.opencodereview/rule.json` on the base branch; the Job merges them with the
 values above.
 
+The review and analysis total budgets are independent and opt-in; an explicit
+`0` also means unlimited. Neither changes `OCR_MAX_TOKENS`, the finite per-group
+context ceiling, or the job deadline. Extended presentation does not impose a
+total token cap or select fewer files. OCR 1.14.11 runs file review and analysis
+in parallel; a partial walkthrough is separate from file-review coverage.
+Its native `--analysis` mode cannot be combined with `--resume`, so removing a
+token cap does not guarantee that a large PR finishes within the job deadline.
+The bridge does not automatically resume or replay incomplete reviews.
+
 The PR title and description reach the model through `--background`, OCR's
 channel for requirement context. The receiver joins them (title first) and
 trims the result at a line or word boundary to the recommended 2000
@@ -192,9 +224,12 @@ characters; the Job clamps it again.
 Without a checkpoint, every push re-reviews the whole `merge-base..head` range,
 so a PR that takes five pushes pays for five full reviews.
 
-1. When a run reviewed everything it selected (`manifest.coverage.failed` is
-   empty and the status is not `partial` or `failed`), the poster appends
+1. When a complete native manifest proves every selected item completed or was
+   reused, with no failed or waived items and no run failure, the poster appends
    `<!-- ocr-checkpoint: <head> base=<base sha> -->` to the sticky summary.
+   Reports count selected, completed, reused, failed, waived and excluded files
+   separately. Missing coverage is unknown; `summary.files_reviewed` is not
+   completion evidence.
 2. On the next `pull_request` event the receiver reads that marker and passes
    `CHECKPOINT_SHA` / `CHECKPOINT_BASE_SHA` to the Job. A manual `/review`
    never gets a checkpoint.
@@ -281,7 +316,7 @@ Operator.
 
 | Component | Tested |
 |---|---|
-| OpenCodeReview CLI | 1.14.3 (pinned in `Dockerfile.job`) |
+| OpenCodeReview CLI | 1.14.11 (pinned in `Dockerfile.job`) |
 | git (Job image) | ≥ 2.41, as OCR requires (`node:*-trixie-slim`; the build checks it) |
 | Kubernetes | 1.28+ (`batch/v1` Jobs, `ttlSecondsAfterFinished`) |
 | Gitea | 1.22+ / 28.x |

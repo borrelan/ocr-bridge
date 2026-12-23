@@ -7,17 +7,40 @@
 2. **Authenticate.** Provider is chosen by header (`X-Gitea-Event` ⇒ Gitea, else
    GitHub App). The HMAC-SHA256 signature is compared in constant time
    (`X-Hub-Signature-256`, or the hex `X-Gitea-Signature` for Gitea). Bad
-   signatures are 401; accepted deliveries are 202 *before* work starts.
+   signatures are 401; accepted deliveries are 202 after durable admission or
+   cancellation, before new review work starts.
 3. **Authorize.** GitHub: `OWNER`/`MEMBER`/`COLLABORATOR` for `/review`.
    Gitea: collaborator permission `owner`/`admin`/`write`.
-4. **Create the Job.** A `batch/v1` Job is named
+4. **Check current PR state.** The provider must confirm the PR is still open
+   before the worker can launch. Unknown state refuses launch. Signed
+   `pull_request.closed` deliveries recheck current state inside the runner's
+   serialized cancellation owner so a
+   late delivery does not cancel a reopened PR. Merges use that same event.
+5. **Create the Job.** A `batch/v1` Job is named
    `ocr-<owner>-<repo>-<pr>-<sha7>` (manual runs get a timestamp suffix). A
    duplicate delivery hits `409 AlreadyExists`, which is a no-op.
-5. **Run.** The Job clones the repo, fetches `refs/pull/<n>/head`, runs
+6. **Run.** The Job clones the repo, fetches `refs/pull/<n>/head`, runs
    `ocr review --from <base> --to <head> --format json`, then posts.
 
-The receiver keeps no queue and no state beyond in-memory metrics. Kubernetes is
-the queue.
+In the default backend Kubernetes is the queue. Closing a PR deletes only its
+matching bridge Jobs, with exact provider/repository/PR environment checks and
+UID/resource-version deletion preconditions. The Helm receiver role therefore
+includes `delete` on Jobs, without broader cluster permissions.
+
+The optional Docker backend owns a durable NFS queue. Close cancellation first
+persists `cancelReason: pr_closed`; queued work never starts, and active work is
+stopped through its verified container labels and ID. The terminal record is
+`failed` with reason `pr_closed`. Startup rechecks queued and recovered running
+PRs, covering close deliveries missed during downtime. An uncertain provider
+lookup refuses startup without terminating existing containers. Persisted
+cancellation resumes cleanup after a controller crash and never replays work.
+
+Both worker modes check the same provider state again before any OCR command or
+checkout. This covers Kubernetes Pending Jobs that start after a close delivery
+was missed. Closed PRs exit with code 3; unknown provider state exits with code 1.
+Neither path runs inference or posts a failure review. Existing running workers
+keep their immutable image until they finish; the worker-start guard applies to
+the updated image.
 
 ## Job environment
 
@@ -40,6 +63,37 @@ the queue.
 Kubernetes Secrets are mounted as env, not files, for the token.
 
 ## Review policy
+
+Docker workers reuse a bare Git object cache under
+`OCR_DATA_ROOT/cache/git/<sha256>`. The key binds the effective provider,
+scheme/authority and repository; credentials and review instructions are not
+cache identity. LocalRunner provisions one worker-owned NFS leaf and mounts only
+that leaf at its same absolute host/container path. `OCR_GIT_CACHE_DIR` is a
+reserved runtime value. Existing containers retain their original mounts during
+recovery; Kubernetes and direct workers without this value use the cold path.
+
+The existing worker Git bootstrap holds a per-repository kernel `flock` through
+bare initialization, fresh remote fetch, exact-head verification, retained-ref
+pinning and shared-clone setup. It releases the lock before review. The checkout
+has its own `.git`, refs, HEAD and index; only objects are borrowed. Both base
+and head, plus borrowed checkpoint commits, have stable retained refs. Automatic
+GC/maintenance and eviction are disabled. Later maintenance must take that same
+lock and preserve every retained borrower's pins. A missing or unsafe cache,
+unexpected origin/configuration or failed remote fetch fails the job; cached
+objects never authorize a stale head or replace the PR-open/range/policy checks.
+
+This adds no project execution or model file-write tool. The cache writer is the
+trusted Git bootstrap, and no sibling cache or Docker socket is mounted. Shared
+worktrees would couple administrative paths across `/workspace/repo` mounts;
+independent shared clones avoid that coupling. Separate preparation containers
+would add a second recovery lifecycle without an additional untrusted writer.
+
+Retained checkout consumers also depend on these objects. A trusted collector
+must validate the expected alternate and mount the same single cache leaf
+read-only at the same absolute path before native Git export. It must never
+derive host mounts from arbitrary repository alternates. Analyzer sandboxes get
+the exported source, without a cache mount. Cache storage is not analyzer or
+review evidence; measured network/write/latency benefits require separate proof.
 
 Mirrors PR-Agent so both can be compared:
 
@@ -65,7 +119,13 @@ Mirrors PR-Agent so both can be compared:
 - **Checkpoints.** A fully covered run records
   `<!-- ocr-checkpoint: <head> base=<sha> -->` in the summary; the next push
   reviews `<checkpoint>..<head>` when the base is unchanged and the checkpoint
-  is an ancestor, and the full range otherwise.
+  is an ancestor, and the full range otherwise. An applicable full-only
+  evidence bundle requires the full range. An incomplete review keeps the
+  previous owned checkpoint without advancing it.
+- **Docker supersession.** Verify the current provider head before admission
+  and launch. Save a new automatic request before cancelling automatic work
+  on prior heads. Manual requests retain their own instruction and are
+  checked for stale heads at launch and recovery.
 - **Routing.** `OCR_ROUTE_SEVERITY_BELOW` / `OCR_ROUTE_CATEGORIES` move
   findings into the summary instead of opening threads; findings with no
   severity or category are never routed.
