@@ -241,9 +241,10 @@ test('a rejected batch stops its individual fallback at the first uncertain crea
 
 test('a failed publication retains the previous owned checkpoint in every intent and final write', async t => {
   const { state, publish, api } = await scenario(t);
-  await publish([A]);
+  const policy = 'f'.repeat(64);
+  await publish([A], { env: { OCR_CHECKPOINT_POLICY_SHA: policy } });
   const previous = parseCheckpoint(state.reports[0].body);
-  assert.deepEqual(previous, { head: '1'.repeat(40), base: BASE });
+  assert.deepEqual(previous, { head: '1'.repeat(40), base: BASE, policy });
   const before = api.received.length;
   state.failCreate = 'uncommitted';
   await publish([A, B], { sequence: 2, rejected: true, errorCode: 'publication_incomplete' });

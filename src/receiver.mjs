@@ -15,7 +15,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { KubernetesRunner, buildKubernetesJob, kubernetesJobName } from './kubernetes-runner.mjs';
-import { ownedGithubComment } from './comment-identity.mjs';
+import { ownedGithubComment, parseCheckpoint } from './comment-identity.mjs';
 import { providerPullRequestState } from './review-api.mjs';
 
 const DEFAULT_COMMANDS = ['/review', '/ocr', '/open-code-review'];
@@ -372,6 +372,7 @@ export function buildReviewJob({
   if (checkpoint?.head && checkpoint?.base) {
     env.push({ name: 'CHECKPOINT_SHA', value: checkpoint.head });
     env.push({ name: 'CHECKPOINT_BASE_SHA', value: checkpoint.base });
+    if (checkpoint.policy) env.push({ name: 'CHECKPOINT_POLICY_SHA', value: checkpoint.policy });
   }
   if (cfg.appId) env.push({ name: 'OCR_GITHUB_APP_ID', value: String(cfg.appId) });
   if (cfg.botLogin) env.push({ name: 'OCR_BOT_LOGIN', value: cfg.botLogin });
@@ -471,14 +472,7 @@ const recordReview = ({ repo, status, tokens, elapsed, findings }) => {
   }
 };
 
-// Machine-readable cross-push checkpoint written by the poster into the sticky
-// summary: `<!-- ocr-checkpoint: <head> base=<base> -->`.
-export const CHECKPOINT_RE = /<!--\s*ocr-checkpoint:\s*([0-9a-f]{7,40})\s+base=([0-9a-f]{7,40})\s*-->/i;
-
-export function parseCheckpoint(body) {
-  const match = CHECKPOINT_RE.exec(String(body || ''));
-  return match ? { head: match[1], base: match[2] } : null;
-}
+export { CHECKPOINT_RE, parseCheckpoint } from './comment-identity.mjs';
 
 // Previous checkpoint for a PR, if the bot has posted one. Fail-closed: any
 // error means the job falls back to the full merge-base range.
@@ -495,7 +489,10 @@ export async function lastCheckpoint(cfg, provider, token, repo, pr) {
           ? Boolean(cfg.giteaBotLogin) && comment.user?.login === cfg.giteaBotLogin
           : ownedGithubComment(comment, { OCR_GITHUB_APP_ID: cfg.appId, OCR_BOT_LOGIN: cfg.botLogin });
         if (owned && String(comment.body || '').split(/\r?\n/).includes('<!-- ocr-summary -->')) {
-          checkpoint = parseCheckpoint(comment.body) || checkpoint;
+          // Never let pagination order decide which report authorizes reuse.
+          if (checkpoint) return null;
+          checkpoint = parseCheckpoint(comment.body);
+          if (!checkpoint) return null;
         }
       }
       if (comments.length < 100) return checkpoint;
@@ -792,7 +789,11 @@ async function resolveJobEnv(job) {
   }
   if (cfg.checkpoint && !job.env.some((item) => item.name === 'OCR_MANUAL_REVIEW')) {
     const checkpoint = await lastCheckpoint(cfg, provider, token, job.repo, job.pr);
-    if (checkpoint) { env.CHECKPOINT_SHA = checkpoint.head; env.CHECKPOINT_BASE_SHA = checkpoint.base; }
+    if (checkpoint) {
+      env.CHECKPOINT_SHA = checkpoint.head;
+      env.CHECKPOINT_BASE_SHA = checkpoint.base;
+      if (checkpoint.policy) env.CHECKPOINT_POLICY_SHA = checkpoint.policy;
+    }
   }
   return env;
 }

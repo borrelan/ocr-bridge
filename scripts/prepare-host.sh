@@ -154,8 +154,9 @@ for unit in docker.service containerd.service docker.socket gitreview.service; d
     [[ ! -L /etc/systemd/system/$unit ]] || die "symlinked unit: $unit"
     actual=$(cat "/etc/systemd/system/$unit")
     if [[ $actual != "$desired" ]]; then
-      legacy=${desired//$'\nEnvironment=OCR_RUNNER=docker'/}
-      [[ $unit == gitreview.service && $actual == "$legacy" ]] || die "different existing unit: $unit"
+      previous=${desired//$'\nKillMode=mixed'/}
+      legacy=${previous//$'\nEnvironment=OCR_RUNNER=docker'/}
+      [[ $unit == gitreview.service && ( $actual == "$previous" || $actual == "$legacy" ) ]] || die "different existing unit: $unit"
       previous_receiver=$actual
     fi
   fi
@@ -180,8 +181,8 @@ for daemon in dockerd containerd; do
 done
 [[ $mode == --apply ]] || { echo 'Plan passed: install existing runtimes and canonical units; leave GitReview disabled.'; exit 0; }
 
-# Different preimages are refused except the exact preceding receiver template,
-# which only lacks the explicit Docker selector and is backed up before update.
+# Only the two exact predecessor receiver templates may be upgraded.
+# Recheck the admitted preimage and back it up before replacement.
 put() {
   local target=$1 mode=$2
   local value

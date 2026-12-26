@@ -34,11 +34,14 @@ export const reviewCoverage = (data) => {
     complete: consistent && counts.selected > 0 && counts.failed === 0 && counts.waived === 0 };
 };
 
+export const unavailableFilters = data => Array.isArray(data.warnings)
+  ? data.warnings.filter(w => w?.type === 'review_filter_unavailable') : [];
+
 export const reportStatus = (data) => {
   const status = String(data.status || '').toLowerCase();
   const manifest = data.manifest;
   if (status === 'failed' || manifest?.terminal_state === 'failed' || manifest?.run_failure) return 'Failed';
-  if (status === 'partial' || manifest?.terminal_state === 'partial'
+  if (unavailableFilters(data).length || status === 'partial' || manifest?.terminal_state === 'partial'
       || (Array.isArray(manifest?.coverage?.failed) && manifest.coverage.failed.length > 0)
       || (Array.isArray(manifest?.coverage?.waived) && manifest.coverage.waived.length > 0)) return 'Partial';
   if (status === 'skipped' || /no items were selected/i.test(String(data.message || ''))) return 'Skipped';

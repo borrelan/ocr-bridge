@@ -121,6 +121,13 @@ not 948. Reused coverage is identified separately from work completed in this ru
 Completion admission validates item IDs and source fingerprints, matching selected/terminal identities,
 disjoint terminal partitions, exhaustive selection coverage and excluded-set
 separation. An empty failed array alone cannot advance a checkpoint.
+A native `review_filter_unavailable` warning makes the report partial unless it
+already failed. The bridge keeps affected candidates in the operator result and
+withholds them from inline comments and the public summary. It matches the exact
+native group key, including commas in filenames. If any affected group cannot
+be identified, it withholds all candidates. No checkpoint advances or threads
+resolve from this report.
+
 Coverage failures and producer warnings are shown separately. Diagnostic lists
 show ten entries plus the remaining count. Full finding fallback evidence is
 not truncated.
@@ -290,8 +297,9 @@ carry finite status messages and a numeric `status` property without response
 bodies, URLs or provider exception text. Operational publication warnings and
 CLI failures do not project raw exceptions.
 
-A patch-identical rebase can carry a legacy report forward without another model
-round. Reports with lifecycle state instead require the guarded review path; a
+A rebase with identical Git change records can carry a non-lifecycle report
+forward when the owned checkpoint still matches the prior head, base and
+worker policy. Missing policy digests require review. Reports with lifecycle state instead require the guarded review path; a
 legacy carry-forward cannot bypass its current-head and generation fences.
 Inline fallback delivery does not change model coverage. Same-run recovery
 preserves the round and nits routing, and unresolved delivery uncertainty blocks

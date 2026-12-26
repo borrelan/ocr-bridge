@@ -8,7 +8,7 @@
 #           OCR_EFFORT, OCR_TASK_TIMEOUT, OCR_MAX_TOKENS_BUDGET, OCR_MAX_TOKENS,
 #           OCR_MAX_TOOLS, OCR_EXCLUDE, OCR_ROUTE_SEVERITY_BELOW, OCR_ROUTE_CATEGORIES,
 #           OCR_ANALYSIS, OCR_ANALYSIS_MAX_TOKENS_BUDGET,
-#           OCR_RESOLVE_OUTDATED, OCR_CHECKPOINT, CHECKPOINT_SHA, CHECKPOINT_BASE_SHA,
+#           OCR_RESOLVE_OUTDATED, OCR_CHECKPOINT, CHECKPOINT_SHA, CHECKPOINT_BASE_SHA, CHECKPOINT_POLICY_SHA,
 #           OCR_SKIP_UNCHANGED_REBASE, OCR_SEVERITY_RUBRIC, OCR_NITS_FIRST_ROUND_ONLY,
 #           OCR_DEMOTE_UNQUOTED_IMPORTANT, OCR_TMPDIR, OCR_WORKDIR, OCR_POSTER.
 set -Eeuo pipefail
@@ -33,14 +33,17 @@ esac
 : "${GIT_TOKEN:?}" "${REPO:?}" "${PR_NUMBER:?}" "${BASE_REF:?}" "${HEAD_SHA:?}"
 : "${OCR_LLM_URL:?}" "${OCR_LLM_MODEL:?}" "${OCR_LLM_TOKEN:?}"
 
-node "$(dirname "${BASH_SOURCE[0]}")/review-api.mjs" --check-open
+# Resolve the worker modules before entering the untrusted checkout.
+WORKER="$(realpath -- "${BASH_SOURCE[0]}")"
+WORKER_DIR="$(dirname "$WORKER")"
+node "$WORKER_DIR/review-api.mjs" --check-open
 
 # Scratch paths. The defaults are the Job's; the overrides exist for
 # run-review.test.mjs, which runs this script against a local origin.
 TMPD="${OCR_TMPDIR:-/tmp}"
 POSTER="${OCR_POSTER:-/usr/local/bin/post-review.mjs}"
 export OCR_TMPDIR="$TMPD"
-COMMAND=(node "$(dirname "${BASH_SOURCE[0]}")/run-command.mjs")
+COMMAND=(node "$WORKER_DIR/run-command.mjs")
 
 publish_failure() {
   trap - ERR
@@ -269,12 +272,30 @@ fi
 
 is_off() { case "${1:-}" in false|0|no|FALSE|False) return 0 ;; *) return 1 ;; esac; }
 
-# The patch a PR proposes: base...head (merge-base to head) through
-# `git patch-id --stable`, which ignores commit ids, messages, line numbers and
-# file order. Empty output for an empty diff.
+# Compare exact old/new object IDs, modes and paths. Stable patch IDs
+# discard whitespace even inside literals. Raw records include binary changes.
 patch_id() {
-  git diff --no-color --no-ext-diff "$1...$2" 2>/dev/null | git patch-id --stable | awk '{print $1}'
+  git diff --raw --no-abbrev --no-renames --no-ext-diff --ignore-submodules=none -z "$1...$2" -- 2>/dev/null |
+    git hash-object --stdin
 }
+
+# The trusted base, never the PR checkout, supplies project policy.
+BASE_RULE="$(git ls-tree "$BASE_SHA" -- .opencodereview/rule.json)"
+OCR_CHECKPOINT_POLICY_SHA="$(node --input-type=module - "$WORKER" "$(command -v ocr)" "$BASE_RULE" <<'POLICY'
+import { pathToFileURL } from 'node:url';
+const [worker, cli, rule] = process.argv.slice(2);
+const { checkpointPolicy } = await import(new URL('./review-context.mjs', pathToFileURL(worker)));
+process.stdout.write(await checkpointPolicy(worker, cli, rule));
+POLICY
+)"
+export OCR_CHECKPOINT_POLICY_SHA
+
+# Legacy, stale and same-head markers must never shrink a full comparison.
+if [[ ! ${CHECKPOINT_SHA:-} =~ ^[0-9a-f]{40}$ || ! ${CHECKPOINT_BASE_SHA:-} =~ ^[0-9a-f]{40}$ ||
+      ${CHECKPOINT_SHA:-} == "$REVIEWED_HEAD" || ${CHECKPOINT_POLICY_SHA:-} != "$OCR_CHECKPOINT_POLICY_SHA" ||
+      ${OCR_MANUAL_REVIEW:-} == true ]]; then
+  unset CHECKPOINT_SHA CHECKPOINT_BASE_SHA CHECKPOINT_POLICY_SHA
+fi
 
 ensure_commit() {
   if [ -n "${OCR_GIT_CACHE_DIR:-}" ]; then
@@ -295,11 +316,13 @@ ensure_commit() {
 # different patch, a failed summary update) falls through to a normal review.
 if ! is_off "${OCR_SKIP_UNCHANGED_REBASE:-true}" \
   && [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
-  && [ "$REVIEWED_HEAD" = "$HEAD_SHA" ] && [ "$CHECKPOINT_SHA" != "$REVIEWED_HEAD" ]; then
-  if ensure_commit "$CHECKPOINT_SHA" && ensure_commit "$CHECKPOINT_BASE_SHA"; then
-    OLD_PATCH="$(patch_id "$CHECKPOINT_BASE_SHA" "$CHECKPOINT_SHA")"
-    NEW_PATCH="$(patch_id "$BASE_SHA" "$REVIEWED_HEAD")"
-    if [ -n "$NEW_PATCH" ] && [ "$OLD_PATCH" = "$NEW_PATCH" ]; then
+  && [ "$REVIEWED_HEAD" = "$HEAD_SHA" ]; then
+  if ensure_commit "$CHECKPOINT_SHA" && ensure_commit "$CHECKPOINT_BASE_SHA" \
+    && OLD_PATCH="$(patch_id "$CHECKPOINT_BASE_SHA" "$CHECKPOINT_SHA")" \
+    && NEW_PATCH="$(patch_id "$BASE_SHA" "$REVIEWED_HEAD")" \
+    && EMPTY_PATCH="$(git hash-object --stdin </dev/null)"; then
+    if [ "$NEW_PATCH" != "$EMPTY_PATCH" ] && [ "$OLD_PATCH" = "$NEW_PATCH" ] \
+      && git diff --quiet --no-ext-diff --no-textconv --ignore-submodules=none "$CHECKPOINT_SHA" "$REVIEWED_HEAD" --; then
       log "rebased, patch unchanged (patch-id ${NEW_PATCH:0:12}); carrying review of ${CHECKPOINT_SHA:0:7} forward"
       if CHECKPOINT_SHA="$CHECKPOINT_SHA" node "$POSTER" --carry-forward; then
         exit 0
@@ -309,9 +332,25 @@ if ! is_off "${OCR_SKIP_UNCHANGED_REBASE:-true}" \
       log "patch changed since ${CHECKPOINT_SHA:0:7} (patch-id ${OLD_PATCH:0:12} -> ${NEW_PATCH:0:12})"
     fi
   else
-    log "checkpoint commits unavailable; cannot compare patches"
+    log "checkpoint comparison unavailable; reviewing the full range"
+    unset CHECKPOINT_SHA CHECKPOINT_BASE_SHA CHECKPOINT_POLICY_SHA
   fi
 fi
+
+# Without a trusted dependency graph we cannot exclude a prior path from
+# review when its caller or dependency may have changed. Compare raw names
+# byte-for-byte, including both sides of renames. Git errors force full review.
+covers_prior_paths() {
+  node --input-type=module - "$BASE_SHA" "$CHECKPOINT_SHA" "$REVIEWED_HEAD" <<'PATHS'
+import { execFileSync } from 'node:child_process';
+const [base, previous, head] = process.argv.slice(2);
+const names = range => execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv',
+  '--no-renames', '--ignore-submodules=none', '--name-only', '-z', range, '--'])
+  .toString('latin1').split('\0').filter(Boolean);
+const delta = new Set(names(previous + '..' + head));
+if (!delta.size || !names(base + '...' + previous).every(name => delta.has(name))) process.exitCode = 1;
+PATHS
+}
 
 # Cross-push checkpoint: the previous run left the head it fully covered in the
 # sticky summary. Review only checkpoint..head when the repo state still proves
@@ -327,7 +366,8 @@ if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
     "${COMMAND[@]}" git fetch -q --no-tags origin "${CHECKPOINT_SHA}" >/dev/null 2>&1 || true
   fi
   if git cat-file -e "${CHECKPOINT_SHA}^{commit}" 2>/dev/null \
-    && git merge-base --is-ancestor "${CHECKPOINT_SHA}" "$REVIEWED_HEAD" 2>/dev/null; then
+    && git merge-base --is-ancestor "${CHECKPOINT_SHA}" "$REVIEWED_HEAD" 2>/dev/null \
+    && covers_prior_paths; then
     FROM_REF="${CHECKPOINT_SHA}"
     log "incremental review from checkpoint ${CHECKPOINT_SHA}"
   else

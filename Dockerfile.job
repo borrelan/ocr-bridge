@@ -24,7 +24,7 @@ RUN dpkg --compare-versions "$(git --version | awk '{print $3}')" ge "${MIN_GIT_
 RUN npm install -g --no-audit --no-fund "@alibaba-group/open-code-review@${OCR_VERSION}" \
  && npm cache clean --force
 
-ENV OCR_NO_UPDATE=1
+ENV OCR_NO_UPDATE=1 OCR_BRIDGE_CLI_VERSION=${OCR_VERSION}
 
 COPY src/run-review.sh /usr/local/bin/run-review.sh
 COPY src/run-command.mjs /usr/local/bin/run-command.mjs

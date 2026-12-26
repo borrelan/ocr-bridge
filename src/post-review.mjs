@@ -19,9 +19,9 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { appId, ownedGithubComment } from './comment-identity.mjs';
+import { appId, ownedGithubComment, parseCheckpoint } from './comment-identity.mjs';
 import { apiRequest, githubComments } from './review-api.mjs';
-import { reviewCoverage, reportStatus } from './review-coverage.mjs';
+import { reviewCoverage, reportStatus, unavailableFilters } from './review-coverage.mjs';
 import { lifecycleContext, publishGithubLifecycle, discoverHistory } from './github-review-lifecycle.mjs';
 import { planLifecycle, readLifecycle, legacyFingerprint } from './review-lifecycle.mjs';
 import { addReviewContext } from './review-context.mjs';
@@ -32,6 +32,8 @@ const DEFAULT_API = 'https://api.github.com';
 export const MARKER = '<!-- ocr-summary -->';
 // Machine-readable cross-push checkpoint embedded in the sticky summary.
 export const CHECKPOINT_PREFIX = '<!-- ocr-checkpoint:';
+const checkpointLine = ({ head, base, policy }) =>
+  `${CHECKPOINT_PREFIX} ${head} base=${base}${policy ? ' policy=' + policy : ''} -->`;
 const CHECKPOINT_LINE_RE = /^<!--\s*ocr-checkpoint:[^>]*-->\s*$/gm;
 // How many reviews of this PR actually ran the model. Round 1 may post nits
 // inline; later rounds keep them in the summary (OCR_NITS_FIRST_ROUND_ONLY).
@@ -113,6 +115,24 @@ export const demoteUnquoted = (findings) => findings.map((finding) => (
     ? { ...finding, severity: 'medium', demoted_from: finding.severity }
     : finding
 ));
+
+// Native fileGroupKey joins byte-sorted paths. Commas can belong to filenames.
+// Withhold every matching group, or the whole report if a key is unresolved.
+const validatedCandidates = data => {
+  const comments = Array.isArray(data.comments) ? data.comments : [];
+  const pending = new Set(unavailableFilters(data).map(w => w.file));
+  if (!pending.size) return comments;
+  const blocked = new Set(), matched = new Set();
+  for (const group of Array.isArray(data.groups) ? data.groups : []) {
+    const paths = group?.files;
+    if (!Array.isArray(paths) || !paths.length || !paths.every(p => typeof p === 'string' && p)) continue;
+    const key = paths.map(p => Buffer.from(p)).sort(Buffer.compare).join(',');
+    if (!pending.has(key)) continue;
+    matched.add(key);
+    for (const path of paths) blocked.add(path);
+  }
+  return matched.size === pending.size ? comments.filter(c => !blocked.has(c?.path)) : [];
+};
 
 export const normalizeFindings = (
   findings,
@@ -309,6 +329,9 @@ export const buildSummary = ({
   const filesLine = `Files: ${files.selected} selected · ${files.completed} completed · ${files.reused} reused`
     + ` · ${files.failed} failed · ${files.waived} waived · ${files.excluded} excluded.`;
   const lines = [MARKER, '### 🤖 OpenCodeReview', ''];
+  if (unavailableFilters(data).length) {
+    lines.push('Finding validation was unavailable. Affected candidates were withheld from publication.', '');
+  }
   if (style === 'extended') {
     lines.push(...identityLines(context), '', statusLine, coverageLine, filesLine, '',
       `Reviewed ${files.completed} file(s): **${count}** finding(s).`,
@@ -387,16 +410,16 @@ export const buildSummary = ({
   const completedCheckpoint = status === 'Complete' && validSha(checkpoint?.head) && validSha(checkpoint?.base)
     ? checkpoint : retainedCheckpoint;
   if (validSha(completedCheckpoint?.head) && validSha(completedCheckpoint?.base)) {
-    lines.push('', `${CHECKPOINT_PREFIX} ${completedCheckpoint.head} base=${completedCheckpoint.base} -->`);
+    lines.push('', checkpointLine(completedCheckpoint));
   }
   return lines.join('\n');
 };
 
 // Carry a previous review forward to a rebased head whose patch is unchanged
-// (run-review.sh compared `git patch-id --stable` of base...head): move the
+// (run-review.sh compared the exact change records): move the
 // checkpoint to the new head/base and say why no review ran. Everything else in
 // the summary, including the round marker, is kept.
-export const carryForwardSummary = (body, { head, base, previousHead, fromRef, style = 'native' }) => {
+export const carryForwardSummary = (body, { head, base, previousHead, policy, fromRef, style = 'native' }) => {
   if (!validSha(head) || !validSha(base)) throw new Error('carry-forward: invalid commit identity');
   const short = (sha) => safeInline(String(sha || '').slice(0, 7));
   const note = `${CARRIED_MARKER} _Rebased, patch unchanged; previous review carried forward_`
@@ -413,7 +436,7 @@ export const carryForwardSummary = (body, { head, base, previousHead, fromRef, s
     ...(style === 'extended' ? ['', ...identityLines({ OCR_REVIEWED_HEAD: head,
       OCR_BASE_SHA: base, HEAD_SHA: head, OCR_FROM_REF: fromRef, OCR_REVIEW_MODE: 'carried' }),
     '', 'Status: **Carried**'] : []));
-  return `${lines.join('\n').replace(/\n{3,}/g, '\n\n')}\n\n${CHECKPOINT_PREFIX} ${head} base=${base} -->`;
+  return `${lines.join('\n').replace(/\n{3,}/g, '\n\n')}\n\n${checkpointLine({ head, base, policy })}`;
 };
 
 // The launch token is a job-bound capability for the receiver, even after its
@@ -508,7 +531,9 @@ export const filterIncrementalByBody = (comments, existing) =>
 export const checkpointFrom = (data, env = process.env) => {
   if (reportStatus(data) !== 'Complete' || String(env.OCR_CHECKPOINT || 'true') === 'false') return null;
   if (!validSha(env.OCR_REVIEWED_HEAD) || !validSha(env.OCR_BASE_SHA)) return null;
-  return { head: env.OCR_REVIEWED_HEAD, base: env.OCR_BASE_SHA };
+  const policy = env.OCR_CHECKPOINT_POLICY_SHA;
+  if (policy !== undefined && !/^[0-9a-f]{64}$/.test(policy)) return null;
+  return { head: env.OCR_REVIEWED_HEAD, base: env.OCR_BASE_SHA, ...(policy && { policy }) };
 };
 
 const flag = (env, name, fallback = true) => {
@@ -580,7 +605,12 @@ async function carryForward({ api, provider, token, repo, pr, style }) {
   if (provider === 'github' && readLifecycle(sticky.body, { repo, pr: Number(pr) })) {
     throw new Error('Lifecycle findings require a current guarded assessment; reviewing instead.');
   }
-  const body = carryForwardSummary(sticky.body, { head, base, previousHead,
+  const prior = parseCheckpoint(sticky.body);
+  const policy = process.env.OCR_CHECKPOINT_POLICY_SHA;
+  if (!policy || prior?.policy !== policy || prior.head !== previousHead || prior.base !== process.env.CHECKPOINT_BASE_SHA) {
+    throw new Error('Checkpoint changed or policy unverified; reviewing instead.');
+  }
+  const body = carryForwardSummary(sticky.body, { head, base, previousHead, policy,
     fromRef: process.env.OCR_FROM_REF, style });
   await writeSticky(api, provider, token, repo, pr, sticky, body);
   await sendReport({ repo, pr: Number(pr), status: 'carried', tokens: 0, findings: 0, posted: 0 });
@@ -649,7 +679,8 @@ export async function main() {
 
   const resultPath = args[0] || '/tmp/result.json';
   const data = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
-  const findings = (Array.isArray(data.comments) ? data.comments : []).map(finding => {
+  const receiverStatus = unavailableFilters(data).length ? reportStatus(data).toLowerCase() : data.status || 'success';
+  const findings = validatedCandidates(data).map(finding => {
     if (!finding || typeof finding !== 'object' || provider === 'gitea') return finding;
     const content = String(finding.content || finding.message || '');
     const ref = /^\[OCR-ID:([^\]]*)\]\s*/i.exec(content);
@@ -670,7 +701,7 @@ export async function main() {
   const nitsSummaryOnly = prior >= 1 && flag(process.env, 'OCR_NITS_FIRST_ROUND_ONLY');
   if (nitsSummaryOnly) console.error(`round ${round}: nits go to the summary only`);
 
-  const { inline: selected, deferred, admitted, excluded, duplicates } = normalizeFindings(findings, {
+  const { inline: selected, deferred, admitted, excluded: skipped, duplicates } = normalizeFindings(findings, {
     provider,
     maxNits: nitsSummaryOnly ? 0 : Number(process.env.OCR_MAX_NITS || 3),
     // Off by default: on prose-heavy repos and doc reviews a correct Important
@@ -682,6 +713,7 @@ export async function main() {
       .map((value) => value.trim())
       .filter(Boolean),
   });
+  const excluded = skipped + (Array.isArray(data.comments) ? data.comments.length - findings.length : 0);
   if (provider !== 'gitea' && (String(process.env.OCR_INCREMENTAL || 'true') !== 'false'
       || lifecycle)) {
     if (context) {
@@ -691,7 +723,7 @@ export async function main() {
         format: { finding: finding => commentBody(finding, { provider, style }),
           inline: finding => toInlineComments([finding], { provider, style }),
           summary: buildSummary, context: process.env } });
-      await sendReport({ repo, pr: Number(pr), status: data.status || 'success',
+      await sendReport({ repo, pr: Number(pr), status: receiverStatus,
         tokens: data.summary?.total_tokens, elapsed: data.summary?.elapsed,
         findings: admitted.length, posted: outcome.posted, updated: outcome.updated });
       if (reportStatus(data) === 'Complete') try {
@@ -791,11 +823,8 @@ export async function main() {
   // not create a duplicate. Only an owned, current checkpoint may be retained
   // when publication or the current review fails. It never advances failed work.
   const current = await findSticky(api, provider, token, repo, pr);
-  const priorCheckpoint = /^<!-- ocr-checkpoint: ([0-9a-f]{7,40}) base=([0-9a-f]{7,40}) -->$/im
-    .exec(String(current?.body || ''));
+  const retainedCheckpoint = parseCheckpoint(current?.body);
   const checkpoint = !publicationIncomplete ? checkpointFrom(data) : null;
-  const retainedCheckpoint = priorCheckpoint
-    ? { head: priorCheckpoint[1], base: priorCheckpoint[2] } : null;
 
   const summaryBody = buildSummary({
     data, posted, total: admitted.length, admitted, suppressed, excluded, duplicates,
@@ -829,7 +858,7 @@ export async function main() {
   await sendReport({
     repo,
     pr: Number(pr),
-    status: data.status || 'success',
+    status: receiverStatus,
     tokens: data.summary?.total_tokens,
     elapsed: data.summary?.elapsed,
     findings: admitted.length,

@@ -12,6 +12,7 @@ Environment=PATH=@DOCKER_BUNDLE@/bin:@INSTALL_PREFIX@:/usr/bin:/bin
 ExecStart=@INSTALL_PREFIX@/node @SOURCE_ROOT@/src/receiver.mjs
 Restart=on-failure
 RestartSec=5
+KillMode=mixed
 TimeoutStopSec=90
 MemoryMax=512M
 TasksMax=128

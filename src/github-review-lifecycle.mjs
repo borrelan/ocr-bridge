@@ -1,7 +1,7 @@
 // GitHub finding lifecycle and delivery. The owned sticky is authoritative;
 // stable-ID markers on inline comments are receipts, never a second ledger.
 import { apiRequest, githubComments } from './review-api.mjs';
-import { ownedGithubComment } from './comment-identity.mjs';
+import { ownedGithubComment, parseCheckpoint } from './comment-identity.mjs';
 import { reviewCoverage, reportStatus } from './review-coverage.mjs';
 import { readLifecycle, encodeLifecycle, planLifecycle, legacyFingerprint } from './review-lifecycle.mjs';
 
@@ -85,8 +85,7 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
   };
   await checkHead();
   const history = await discoverHistory(api, token, repo, pr);
-  const priorCheckpoint = /^<!-- ocr-checkpoint: ([0-9a-f]{7,40}) base=([0-9a-f]{7,40}) -->$/im
-    .exec(String(history.sticky?.body || ''));
+  const priorCheckpoint = parseCheckpoint(history.sticky?.body);
   let sticky = history.sticky;
   const roots = list => list.filter(c => ownedGithubComment(c) && !c.in_reply_to_id && positiveId(c.id));
   let comments = roots(await githubComments(api, token, `/repos/${repo}/pulls/${pr}/comments`));
@@ -156,7 +155,7 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
     const body = format.summary({ data, admitted: findings.admitted, posted, total: findings.admitted.length,
       suppressed, excluded: findings.excluded, duplicates: findings.duplicates, failed,
       deferred: findings.deferred, checkpoint: final && !failed.length && !warnings.length ? checkpoint : null,
-      retainedCheckpoint: priorCheckpoint ? { head: priorCheckpoint[1], base: priorCheckpoint[2] } : null,
+      retainedCheckpoint: priorCheckpoint,
       round, nitsSummaryOnly, context: format.context, publicationWarnings: operational, style })
       + cumulative() + '\n\n' + encodeLifecycle(ledger);
     if (body.length > 65536) throw fault('report_exceeds_github_limit');

@@ -3,8 +3,25 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+
+// Hash trusted worker inputs before deciding whether to narrow the comparison.
+// Exclude credentials, transient paths, scheduling and prior finding context.
+export async function checkpointPolicy(worker, cli, baseRule, env = process.env) {
+  const settings = ['OCR_INCLUDE', 'OCR_EXCLUDE', 'OCR_SEVERITY_RUBRIC', 'OCR_INSTRUCTION',
+    'OCR_BACKGROUND', 'OCR_EFFORT', 'OCR_LANGUAGE', 'OCR_ANALYSIS', 'OCR_REPORT_STYLE',
+    'OCR_LLM_MODEL', 'OCR_LLM_FALLBACK_MODEL', 'OCR_LLM_PROTOCOL', 'OCR_MAX_TOOLS',
+    'OCR_MAX_TOKENS', 'OCR_BRIDGE_CLI_VERSION'].map(key => [key, env[key] || '']);
+  const hashes = [];
+  for (const file of [worker, cli]) {
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    hashes.push(hash.digest('hex'));
+  }
+  return createHash('sha256').update(JSON.stringify([1, hashes, baseRule, settings])).digest('hex');
+}
 
 const execute = promisify(execFile);
 const MAX_UNICODE = 0x10ffff;

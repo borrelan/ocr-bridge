@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { addReviewContext } from './review-context.mjs';
+import { addReviewContext, checkpointPolicy } from './review-context.mjs';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
 const item = (file, id = 'a'.repeat(64)) => ({ id, finding: { path: file,
@@ -152,4 +152,24 @@ test('malformed policy and traversal history fail before native invocation', asy
   await assert.rejects(fs.stat(f.calls), { code: 'ENOENT' });
   f.options.items = []; await fs.writeFile(f.rulePath, '{');
   await assert.rejects(addReviewContext(f.options), { code: 'review_context_invalid_rule' });
+});
+
+
+test('checkpoint policy follows worker, CLI, trusted rules and review settings without credentials', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ocr-policy-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const worker = path.join(dir, 'worker'), cli = path.join(dir, 'cli');
+  await fs.writeFile(worker, 'worker');
+  await fs.writeFile(cli, 'cli');
+  const current = await checkpointPolicy(worker, cli, 'rule', {});
+  assert.match(current, /^[a-f0-9]{64}$/);
+  assert.equal(await checkpointPolicy(worker, cli, 'rule', { GIT_TOKEN: 'fixture',
+    OCR_LLM_TOKEN: 'fixture', OCR_CONCURRENCY: '8', OCR_JOB_NAME: 'another-job' }), current);
+  for (const key of ['OCR_EFFORT', 'OCR_LLM_MODEL', 'OCR_EXCLUDE', 'OCR_INCLUDE', 'OCR_BACKGROUND',
+    'OCR_SEVERITY_RUBRIC', 'OCR_LANGUAGE', 'OCR_INSTRUCTION', 'OCR_ANALYSIS', 'OCR_BRIDGE_CLI_VERSION']) {
+    assert.notEqual(await checkpointPolicy(worker, cli, 'rule', { [key]: 'different' }), current, key);
+  }
+  assert.notEqual(await checkpointPolicy(worker, cli, 'new-rule', {}), current);
+  assert.notEqual(await checkpointPolicy(worker, worker, 'rule', {}), current);
+  assert.notEqual(await checkpointPolicy(cli, cli, 'rule', {}), current);
 });

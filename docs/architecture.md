@@ -35,6 +35,12 @@ PRs, covering close deliveries missed during downtime. An uncertain provider
 lookup refuses startup without terminating existing containers. Persisted
 cancellation resumes cleanup after a controller crash and never replays work.
 
+The Docker receiver uses systemd `KillMode=mixed`. On a normal stop only
+the receiver gets SIGTERM. Its lock holder must survive until the runner
+settles owned workers and releases the lock by closing stdin. Queued jobs
+remain durable for restart. The 90-second stop timeout still applies to
+the service control group. Docker containers are outside that group.
+
 Both worker modes check the same provider state again before any OCR command or
 checkout. This covers Kubernetes Pending Jobs that start after a close delivery
 was missed. Closed PRs exit with code 3; unknown provider state exits with code 1.
@@ -52,7 +58,7 @@ the updated image.
 | `REPO`, `PR_NUMBER`, `BASE_REF`, `HEAD_SHA` | review target |
 | `GITEA_API_URL`, `GITEA_BOT_LOGIN` | Gitea posting |
 | `OCR_LLM_*` | endpoint, model, fallback, extra body, timeout |
-| `CHECKPOINT_SHA`, `CHECKPOINT_BASE_SHA` | last fully reviewed head and its base, when the summary has one |
+| `CHECKPOINT_SHA`, `CHECKPOINT_BASE_SHA`, `CHECKPOINT_POLICY_SHA` | last fully reviewed head, base and policy digest, when the summary has one |
 | `OCR_CHECKPOINT`, `OCR_RESOLVE_OUTDATED`, `OCR_ROUTE_SEVERITY_BELOW`, `OCR_ROUTE_CATEGORIES` | review policy, forwarded only when set |
 | `OCR_NITS_FIRST_ROUND_ONLY`, `OCR_SKIP_UNCHANGED_REBASE`, `OCR_SEVERITY_RUBRIC`, `OCR_DEMOTE_UNQUOTED_IMPORTANT` | convergence, forwarded only when set |
 | `OCR_BACKGROUND` | PR title + description, passed as `--background` |
@@ -117,9 +123,9 @@ Mirrors PR-Agent so both can be compared:
 - **Incremental.** Inline findings already posted by the bot are skipped.
   GitHub compares line intervals; Gitea compares the rendered body per path.
 - **Checkpoints.** A fully covered run records
-  `<!-- ocr-checkpoint: <head> base=<sha> -->` in the summary; the next push
-  reviews `<checkpoint>..<head>` when the base is unchanged and the checkpoint
-  is an ancestor, and the full range otherwise. An applicable full-only
+  `<!-- ocr-checkpoint: <head> base=<sha> policy=<digest> -->` in the summary; the next push
+  reviews `<checkpoint>..<head>` when policy and base are unchanged and the checkpoint
+  is a strict ancestor and the delta includes every previously changed path. Otherwise the worker reviews the full range. An applicable full-only
   evidence bundle requires the full range. An incomplete review keeps the
   previous owned checkpoint without advancing it.
 - **Docker supersession.** Verify the current provider head before admission
@@ -130,7 +136,7 @@ Mirrors PR-Agent so both can be compared:
   findings into the summary instead of opening threads; findings with no
   severity or category are never routed.
 - **Convergence.** Nits are posted inline on a PR's first review only
-  (`OCR_NITS_FIRST_ROUND_ONLY`); a rebase with an unchanged `git patch-id`
+  (`OCR_NITS_FIRST_ROUND_ONLY`); a rebase with identical head trees, changed paths, modes and old/new object IDs
   carries the previous review forward (`OCR_SKIP_UNCHANGED_REBASE`); a
   severity rubric defines Important (`OCR_SEVERITY_RUBRIC`); optionally, an
   Important finding that quotes no code is posted as a nit

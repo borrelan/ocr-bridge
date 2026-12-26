@@ -27,6 +27,45 @@ class InstallerConfigTests(unittest.TestCase):
         env.update(inherited)
         return subprocess.run(["bash", str(self.script), mode], env=env, capture_output=True, text=True, timeout=5)
 
+    def test_receiver_upgrade_and_stop_policy(self):
+        unit = Path(__file__).resolve().parents[1] / "deploy/systemd/gitreview.service"
+        desired = unit.read_text()
+        previous = desired.replace("KillMode=mixed\n", "")
+        legacy = previous.replace("Environment=OCR_RUNNER=docker\n", "")
+        self.assertEqual([line for line in desired.splitlines() if line.startswith("KillMode=")], ["KillMode=mixed"])
+        # Exercise the installer unit preflight and backup in a private tree.
+        script = self.script.read_text()
+        preflight = script[script.index("previous_receiver="):script.index("targets=(")]
+        put = script[script.index("put() {"):script.index('install -d -m 0755 "$OCR_INSTALL_PREFIX"')]
+        program = """
+set -eu
+die() { echo "$*" >&2; exit 42; }
+systemctl() { :; }
+render() { cat desired; }
+OCR_INSTALL_PREFIX=$PWD
+declare -A files=([docker.service]=/dev/null [containerd.service]=/dev/null [docker.socket]=/dev/null)
+""" + preflight + put + """
+put /etc/systemd/system/gitreview.service 0644 < desired
+"""
+        for name, before, allowed in (
+            ("current", desired, True), ("previous", previous, True), ("legacy", legacy, True),
+            ("custom", previous.replace("TimeoutStopSec=90", "TimeoutStopSec=91"), False),
+            ("wrong mode", desired.replace("mixed", "process"), False),
+            ("missing selector", desired.replace("Environment=OCR_RUNNER=docker\n", ""), False),
+        ):
+            with self.subTest(name=name):
+                root = self.root / name.replace(" ", "-")
+                root.mkdir()
+                (root / "desired").write_text(desired)
+                target = root / "gitreview.service"
+                target.write_text(before)
+                result = subprocess.run(["bash", "-c", program.replace("/etc/systemd/system/", "./")],
+                                        cwd=root, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0 if allowed else 42, result.stderr)
+                self.assertEqual(target.read_text(), desired if allowed else before)
+                self.assertEqual([p.read_text() for p in root.glob("backups/*/gitreview.service")],
+                                 [before] if allowed and before != desired else [])
+
     def test_secret_values_are_never_evaluated_as_shell(self):
         marker = self.root / "unexpected-execution"
         values = dict(self.base, GITHUB_WEBHOOK_SECRET=f"$(touch {marker})")

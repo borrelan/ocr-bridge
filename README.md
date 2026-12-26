@@ -226,16 +226,22 @@ so a PR that takes five pushes pays for five full reviews.
 
 1. When a complete native manifest proves every selected item completed or was
    reused, with no failed or waived items and no run failure, the poster appends
-   `<!-- ocr-checkpoint: <head> base=<base sha> -->` to the sticky summary.
+   `<!-- ocr-checkpoint: <head> base=<base sha> policy=<digest> -->` to the sticky summary.
    Reports count selected, completed, reused, failed, waived and excluded files
    separately. Missing coverage is unknown; `summary.files_reviewed` is not
    completion evidence.
 2. On the next `pull_request` event the receiver reads that marker and passes
-   `CHECKPOINT_SHA` / `CHECKPOINT_BASE_SHA` to the Job. A manual `/review`
+   `CHECKPOINT_SHA`, `CHECKPOINT_BASE_SHA` and `CHECKPOINT_POLICY_SHA` to the Job. A manual `/review`
    never gets a checkpoint.
-3. The Job uses it only if the base ref still resolves to the recorded base,
+3. The worker recomputes the policy digest from its script, OCR executable,
+   configured CLI version, trusted base rule entry and review settings including
+   model, effort, language, scope and PR background. Legacy markers without a
+   digest, policy changes and same-head retries require a full comparison.
+4. Incremental review also requires that the base ref still resolves to the recorded base,
    the fetched head is the webhook head, and the checkpoint is an ancestor of
-   the head (`git merge-base --is-ancestor`). Otherwise it logs
+   the head (`git merge-base --is-ancestor`). The new delta must include every
+   previously changed path. Without a trusted dependency graph, an omitted
+   caller or dependency could have become invalid. Otherwise it logs
    `checkpoint … unusable; reviewing the full range`.
 
 Fail-closed is the point: a force-push, a merge from the base branch, a
@@ -270,7 +276,7 @@ Four settings address them. The first three are on by default.
 | Setting | Default | What it does |
 |---|---|---|
 | `OCR_NITS_FIRST_ROUND_ONLY` | on | The poster counts reviews in the sticky summary (`<!-- ocr-round: N -->`; a summary from before the marker counts as one, the "nothing reviewable" summary as zero). Round 1 posts up to `OCR_MAX_NITS` nits inline. Later rounds post only Important findings inline and list nits in a collapsed *Nits* section of the summary. |
-| `OCR_SKIP_UNCHANGED_REBASE` | on | With a checkpoint, the Job compares `git diff <base>...<head> \| git patch-id --stable` for the checkpoint (against its recorded base) and for the new head (against the current base). If they are equal and non-empty, the model is not run: `post-review.mjs --carry-forward` moves the checkpoint to the new head and notes "Rebased, patch unchanged; previous review carried forward". Any doubt (no checkpoint, a commit that cannot be fetched, no summary to update) falls back to a normal review. `/report` records the run as `carried`. |
+| `OCR_SKIP_UNCHANGED_REBASE` | on | With a checkpoint, the Job compares the exact changed paths, modes and old/new Git object IDs from each merge base for the checkpoint (against its recorded base) and for the new head (against the current base). If they are equal and non-empty and the two head trees are identical, the model is not run: `post-review.mjs --carry-forward` moves the checkpoint to the new head and notes "Rebased, patch unchanged; previous review carried forward". Any doubt (missing or abbreviated checkpoint, unrelated history, unavailable commit, no summary to update) falls back to a normal review. `/report` records the run as `carried`. |
 | `OCR_SEVERITY_RUBRIC` | on | Appends a rubric to every rule in the generated rule file, and to a trailing `**` catch-all, because OCR applies only the first matching rule: high/critical only for a defect with a concrete triggering input or state, the wrong result, and a backtick quote of the code path; anything else is medium or low. Any value other than true/false replaces the text. |
 | `OCR_DEMOTE_UNQUOTED_IMPORTANT` | **off** | A backstop in the poster: a high/critical finding whose text has no inline code span is posted as a nit. It is a heuristic, and on prose-heavy repositories or documentation reviews a correct Important finding often quotes no code, so turn it on only where findings are about code. |
 

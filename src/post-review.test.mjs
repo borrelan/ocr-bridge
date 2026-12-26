@@ -46,6 +46,9 @@ const coverageItems = (count, offset = 0) => Array.from({ length: count }, (_, i
   item_id: (i + offset + 1).toString(16).padStart(64, '0'), path: `src/file-${i + offset}.py`,
   fingerprint: createHash('sha256').update('fixture-source:' + (i + offset)).digest('hex'),
 }));
+const inlineOf = (received) => received
+  .filter((r) => r.method === 'POST' && r.url.includes('/reviews'))
+  .flatMap((r) => JSON.parse(r.body).comments.map((c) => c.body));
 const nativeManifest = (coverage = {}, terminal_state = 'complete') => {
   const selected = coverageItems(1);
   return { schema_version: 'ocr.run-manifest/v1', terminal_state,
@@ -669,9 +672,6 @@ test('late renewal failure aborts inline and optional thread phases without furt
 test('nits once: the first review posts nits inline, later reviews keep them in the summary', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-rounds-'));
   const result = findingsResult(dir);
-  const inlineOf = (received) => received
-    .filter((r) => r.method === 'POST' && r.url.includes('/reviews'))
-    .flatMap((r) => JSON.parse(r.body).comments.map((c) => c.body));
   const summaryOf = (received) => JSON.parse(received
     .find((r) => (r.method === 'PATCH' || r.method === 'POST') && r.url.includes('/issues/')).body).body;
 
@@ -722,9 +722,6 @@ test('demoting unquoted Important findings is opt-in', async () => {
       { path: 'docs/a.md', start_line: 2, end_line: 2, severity: 'high', content: 'The install step is wrong' },
     ],
   }));
-  const inlineOf = (received) => received
-    .filter((r) => r.method === 'POST' && r.url.includes('/reviews'))
-    .flatMap((r) => JSON.parse(r.body).comments.map((c) => c.body));
 
   const byDefault = await mockGithub(null);
   try {
@@ -748,19 +745,37 @@ test('demoting unquoted Important findings is opt-in', async () => {
   })]);
 });
 
+const boundCheckpoint = {
+  CHECKPOINT_SHA: 'a'.repeat(40), CHECKPOINT_BASE_SHA: 'b'.repeat(40),
+  OCR_CHECKPOINT_POLICY_SHA: 'e'.repeat(64),
+};
+const previousMarker = `<!-- ocr-checkpoint: ${boundCheckpoint.CHECKPOINT_SHA} base=${boundCheckpoint.CHECKPOINT_BASE_SHA} policy=${boundCheckpoint.OCR_CHECKPOINT_POLICY_SHA} -->`;
+
+test('carry-forward refuses legacy, missing and changed checkpoint identities without writing', async t => {
+  for (const marker of ['', previousMarker.replace(/ policy=[a-f0-9]+/, ''),
+    previousMarker.replace('a'.repeat(40), 'c'.repeat(40)),
+    previousMarker.replace('b'.repeat(40), 'd'.repeat(40)),
+    previousMarker.replace('e'.repeat(64), 'f'.repeat(64))]) {
+    const api = await mockGithub(`${MARKER}\n### OpenCodeReview\n${marker}`);
+    t.after(() => api.server.close());
+    await assert.rejects(postWith(api.url, ['--carry-forward'], boundCheckpoint), /publication failed/);
+    assert.ok(api.received.every(r => r.method === 'GET'));
+  }
+});
+
 test('--carry-forward patches the sticky summary and posts no review', async () => {
   const sticky = `${MARKER}\n### 🤖 OpenCodeReview\n\nReviewed 2 file(s)\n\n<!-- ocr-round: 1 -->\n\n`
-    + `<!-- ocr-checkpoint: ${'a'.repeat(40)} base=${'b'.repeat(40)} -->`;
+    + previousMarker;
   const api = await mockGithub(sticky);
   try {
-    await postWith(api.url, ['--carry-forward'], { CHECKPOINT_SHA: 'a'.repeat(40) });
+    await postWith(api.url, ['--carry-forward'], boundCheckpoint);
   } finally {
     api.server.close();
   }
   assert.equal(api.received.some((r) => r.url.includes('/reviews')), false);
   const patch = api.received.find((r) => r.method === 'PATCH');
   const body = JSON.parse(patch.body).body;
-  assert.deepEqual(parseCheckpoint(body), { head: 'c'.repeat(40), base: 'd'.repeat(40) });
+  assert.deepEqual(parseCheckpoint(body), { head: 'c'.repeat(40), base: 'd'.repeat(40), policy: boundCheckpoint.OCR_CHECKPOINT_POLICY_SHA });
   assert.match(body, /carried forward/);
 
   const empty = await mockGithub(null);
@@ -1216,9 +1231,9 @@ test('native is the default; CLI flags override environment and invalid styles m
 });
 
 test('native carry-forward keeps the historical presentation', async (t) => {
-  const api = await mockGithub(`${MARKER}\n### 🤖 OpenCodeReview\n\nReviewed 2 file(s)\n<!-- ocr-round: 1 -->`);
+  const api = await mockGithub(`${MARKER}\n### 🤖 OpenCodeReview\n\nReviewed 2 file(s)\n<!-- ocr-round: 1 -->\n${previousMarker}`);
   t.after(() => api.server.close());
-  await postWith(api.url, ['--carry-forward'], { OCR_REPORT_STYLE: '' });
+  await postWith(api.url, ['--carry-forward'], { ...boundCheckpoint, OCR_REPORT_STYLE: '' });
   assert.match(publishedSummary(api), /carried forward/);
   assert.doesNotMatch(publishedSummary(api), /Reviewed head:|Requested head:|Range:|Status: \*\*Carried/);
 });
@@ -1294,5 +1309,43 @@ test('native publication failures retain finite warnings and evidence without an
     assert.match(text, /load\(""\)/);
     assert.equal(parseCheckpoint(text), null);
     assert.doesNotMatch(text, /already reported|admitted\.|Behavior walkthrough:|private provider exception/);
+  }
+});
+
+test('unavailable filter withholds only affected groups and blocks the checkpoint', async t => {
+  const paths = ['z.py', 'a,b.py', 'src/a.py'];
+  const selected = coverageItems(3).map((item, i) => ({ ...item, path: paths[i] }));
+  const data = reportData(paths.map(path => finding({ path, content: 'candidate for ' + path })), {
+    manifest: nativeManifest({ selected, completed: selected }),
+    groups: [{ files: paths.slice(0, 2) }, { files: paths.slice(2) }],
+    warnings: [{ type: 'review_filter_unavailable', file: 'a,b.py,z.py', message: 'invalid decision' }],
+  });
+  const env = { OCR_REVIEWED_HEAD: 'abc1234', OCR_BASE_SHA: 'def5678' };
+  assert.equal(checkpointFrom(data, env), null);
+  const api = await fixturePoster(t, data);
+  assert.match(publishedSummary(api), /Status: \*\*Partial/);
+  assert.match(publishedSummary(api), /validation was unavailable/);
+  assert.equal(inlineOf(api.received).length, 1);
+  assert.match(inlineOf(api.received)[0], /candidate for src\/a.py/);
+  assert.doesNotMatch(JSON.stringify(api.received), /candidate for (z|a,b)\.py/);
+  const missing = await fixturePoster(t, { ...data, groups: [] });
+  assert.equal(inlineOf(missing.received).length, 0);
+  assert.doesNotMatch(JSON.stringify(missing.received), /candidate for/);
+});
+
+test('ambiguous validation keys quarantine every matching group in any order', async t => {
+  const groups = [{ files: ['a.py,b.py'] }, { files: ['b.py', 'a.py'] }, { files: ['ok.py'] }];
+  const paths = groups.flatMap(g => g.files);
+  const selected = coverageItems(paths.length).map((item, i) => ({ ...item, path: paths[i] }));
+  const comments = paths.map(path => finding({ path, content: path === 'ok.py' ? 'verified sibling' : 'unverified candidate' }));
+  const warning = { type: 'review_filter_unavailable', file: 'a.py,b.py', message: 'invalid decision' };
+  for (const order of [groups, [...groups].reverse()]) {
+    const data = reportData(comments, { groups: order, warnings: [warning, warning],
+      manifest: nativeManifest({ selected, completed: selected }) });
+    const api = await fixturePoster(t, data);
+    assert.equal(inlineOf(api.received).length, 1);
+    assert.match(inlineOf(api.received)[0], /verified sibling/);
+    assert.doesNotMatch(JSON.stringify(api.received), /unverified candidate/);
+    assert.match(publishedSummary(api), /Status: \*\*Partial\*\*/);
   }
 });

@@ -7,10 +7,11 @@ FROM ${BASE_JOB_IMAGE}
 RUN rm -f /usr/local/bin/ocr
 COPY native/opencodereview /usr/local/bin/ocr
 COPY src/run-review.sh /usr/local/bin/run-review.sh
-COPY src/post-review.mjs src/github-review-lifecycle.mjs src/review-api.mjs /usr/local/bin/
+COPY src/post-review.mjs src/comment-identity.mjs src/review-context.mjs src/github-review-lifecycle.mjs src/review-api.mjs src/review-coverage.mjs src/review-lifecycle.mjs src/review-threads.mjs src/run-command.mjs /usr/local/bin/
 COPY evidence/ /usr/local/share/ocr-bridge/evidence/
 ENV OCR_NO_UPDATE=1 OCR_EVIDENCE_ROOT=/usr/local/share/ocr-bridge/evidence
 RUN chmod 0755 /usr/local/bin/ocr /usr/local/bin/run-review.sh \
  && chmod -R a=rX /usr/local/share/ocr-bridge/evidence \
+ && node --input-type=module -e "await import('/usr/local/bin/post-review.mjs')" \
  && flock --version \
  && /usr/local/bin/ocr --version

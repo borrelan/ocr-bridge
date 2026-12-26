@@ -6,6 +6,7 @@
 // The script's GitHub remote URL is redirected to a local bare repository with
 // GIT_CONFIG_* url.insteadOf, so nothing touches the network.
 import test from 'node:test';
+import { checkpointPolicy } from './review-context.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -43,6 +44,11 @@ const commit = (dir, file, text, message) => {
   git(dir, 'commit', '-q', '-m', message);
   return git(dir, 'rev-parse', 'HEAD');
 };
+
+// Default fixture base has no project rule. Compute its identity from the
+// installed stub, separately from the worker's current environment.
+const fixturePolicy = root => checkpointPolicy(script, path.join(root, 'bin/ocr'), '',
+  { OCR_LLM_MODEL: 'm', OCR_REPORT_STYLE: 'native' });
 
 // A work repo plus a bare origin; `publish` pushes main and a PR head ref.
 const setup = async (t) => {
@@ -120,6 +126,7 @@ server.listen(0, '127.0.0.1', () => fs.writeFileSync(path.join(root, 'api-port')
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   const githubApi = 'http://127.0.0.1:' + fs.readFileSync(portFile, 'utf8');
+  const policy = await fixturePolicy(root);
   const runOptions = env => ({
       env: {
         PATH: `${bin}:${process.env.PATH}`,
@@ -133,6 +140,7 @@ server.listen(0, '127.0.0.1', () => fs.writeFileSync(path.join(root, 'api-port')
         OCR_TMPDIR: path.join(root, 'tmp'),
         OCR_WORKDIR: path.join(root, 'workspace'),
         OCR_POSTER: poster,
+        ...(env.CHECKPOINT_SHA && { CHECKPOINT_POLICY_SHA: policy }),
         ...env,
       },
       encoding: 'utf8',
@@ -253,6 +261,57 @@ test('cache checkpoint fetch pins an out-of-range commit before borrowing it', a
   assert.match(r.reviews[0], new RegExp(`--from ${f.base} `), 'nonancestor checkpoint retains the full comparison');
 });
 
+test('checkpoint with unrelated history falls back to the pinned full range', async t => {
+  const f = await cacheFixture(t);
+  git(f.work, 'checkout', '-q', '--orphan', 'unrelated');
+  const checkpoint = commit(f.work, 'checkpoint.txt', 'unrelated history\n', 'orphan');
+  f.publish({ 'refs/keep/unrelated': checkpoint });
+  const result = f.run(f.env('orphan-job', { CHECKPOINT_SHA: checkpoint, CHECKPOINT_BASE_SHA: f.base }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.reviews.length, 1);
+  assert.match(result.reviews[0], new RegExp(`--from ${f.base} `));
+});
+
+test('checkpoint cannot hide a whitespace-only change to a string literal', async t => {
+  const { root, work, publish, run } = await setup(t);
+  fs.mkdirSync(path.join(root, 'tmp'));
+  const base = commit(work, 'base.txt', 'base\n', 'base');
+  const previous = commit(work, 'title.go', 'const title = "a b"\n', 'previous');
+  const head = commit(work, 'title.go', 'const title = "ab"\n', 'change title');
+  publish({ 'refs/heads/main': base, 'refs/pull/7/head': head });
+  const result = run({ BASE_REF: 'main', HEAD_SHA: head, CHECKPOINT_SHA: previous, CHECKPOINT_BASE_SHA: base });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.reviews.length, 1);
+  assert.match(result.reviews[0], new RegExp(`--from ${previous} `));
+  assert.ok(result.posts.every(p => !p.argv.includes('--carry-forward')));
+});
+
+test('same-head checkpoint never feeds an empty range to OCR', async t => {
+  const f = await cacheFixture(t);
+  const result = f.run(f.env('same-head', { CHECKPOINT_SHA: f.head, CHECKPOINT_BASE_SHA: f.base }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.reviews.length, 1);
+  assert.match(result.reviews[0], new RegExp(`--from ${f.base} `));
+});
+
+test('missing and changed checkpoint policy require the full comparison', async t => {
+  const f = await cacheFixture(t);
+  const head = commit(f.work, 'src/b.rs', 'fn second() {}\n', 'second');
+  f.publish({ 'refs/pull/7/head': head });
+  for (const [name, overrides] of [
+    ['legacy', { CHECKPOINT_POLICY_SHA: '' }], ['changed', { CHECKPOINT_POLICY_SHA: 'a'.repeat(64) }],
+    ['effort', { OCR_EFFORT: 'high' }], ['manual', { OCR_MANUAL_REVIEW: 'true' }],
+    ['short', { CHECKPOINT_SHA: f.head.slice(0, 7) }],
+  ]) {
+    reset(f.root);
+    const result = f.run(f.env(name, { HEAD_SHA: head, CHECKPOINT_SHA: f.head,
+      CHECKPOINT_BASE_SHA: f.base, ...overrides }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.reviews.length, 1);
+    assert.match(result.reviews[0], new RegExp(`--from ${f.base} `), name);
+  }
+});
+
 test('cache shared clones retain gitlinks without initializing submodules', async t => {
   const f = await cacheFixture(t);
   write(f.work, '.gitmodules', '[submodule "nested"]\n path = nested\n url = file:///must-not-access-submodule\n');
@@ -360,7 +419,7 @@ fs.writeFileSync(args[args.indexOf('--output') + 1], JSON.stringify({status:'com
     ? fs.readFileSync(argvLog, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   return { ...f, base, head, evidenceRoot, evidencePath, bundle, calls,
     inferred: () => fs.existsSync(inferenceLog),
-    env: { BASE_REF: 'main', HEAD_SHA: head, OCR_EVIDENCE_ROOT: evidenceRoot } };
+    env: { BASE_REF: 'main', HEAD_SHA: head, OCR_EVIDENCE_ROOT: evidenceRoot, CHECKPOINT_POLICY_SHA: await fixturePolicy(f.root) } };
 };
 
 test('diverged base binds assessment and evidence to the effective merge-base', async t => {
@@ -379,6 +438,7 @@ test('diverged base binds assessment and evidence to the effective merge-base', 
 test('incremental evidence selects the exact range, retains a matching full comparison, and refuses stale evidence', async t => {
   for (const kind of ['exact','full','stale']) {
     const f = await evidenceFixture(t);
+    write(f.work, 'src/a.rs', 'fn a() { b(); }\n');
     const next = commit(f.work, 'src/b.rs', 'fn b() {}\n', 'next');
     f.publish({'refs/pull/7/head':next});
     const exact = 'o/r/' + f.head + '..' + next + '.json';
@@ -396,6 +456,7 @@ test('incremental evidence selects the exact range, retains a matching full comp
 
 test('incremental head-only stale evidence refuses inference instead of losing evidence', async t => {
   const f = await evidenceFixture(t);
+  write(f.work, 'src/a.rs', 'fn a() { b(); }\n');
   const next = commit(f.work, 'src/b.rs', 'fn b() {}\n', 'next');
   f.publish({'refs/pull/7/head':next});
   write(f.evidenceRoot, 'o/r/' + next + '.json', JSON.stringify({...f.bundle,base_sha:'a'.repeat(40),head_sha:next}));
@@ -629,6 +690,35 @@ test('large review budgets are opt-in and independent of the per-group context c
   }
 });
 
+for (const variant of ['caller', 'dependency', 'rebase']) {
+  test('checkpoint includes both sides after changing a ' + variant, async t => {
+    const { root, work, publish, run } = await setup(t);
+    fs.mkdirSync(path.join(root, 'tmp'));
+    const caller = 'src/caller.js';
+    const dependency = 'src/lib.js';
+    write(work, caller, 'use(0)\n');
+    const base = commit(work, dependency, 'function use(n) { return n }\n', 'base');
+    git(work, 'checkout', '-q', '-b', 'pr');
+    const updateCaller = () => commit(work, caller, 'use(1)\n', 'caller');
+    const updateLibrary = () => commit(work, dependency, 'function use(n) { return 1/(1-n) }\n', 'library');
+    const previous = variant === 'caller' ? updateLibrary() : updateCaller();
+    let tip = base;
+    if (variant === 'rebase') {
+      git(work, 'checkout', '-q', 'main');
+      tip = updateLibrary();
+      git(work, 'checkout', '-q', 'pr');
+      git(work, 'rebase', '-q', 'main');
+    } else if (variant === 'caller') updateCaller();
+    else updateLibrary();
+    const head = git(work, 'rev-parse', 'HEAD');
+    publish({ 'refs/heads/main': tip, 'refs/pull/7/head': head, 'refs/keep/previous': previous });
+    const result = run({ BASE_REF: 'main', HEAD_SHA: head, CHECKPOINT_SHA: previous, CHECKPOINT_BASE_SHA: base });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.reviews.length, 1);
+    assert.match(result.reviews[0], new RegExp('--from ' + tip + ' '));
+  });
+}
+
 test('a rebase onto a newer base with the same patch carries the review forward', async t => {
   const { root, work, publish, run } = await setup(t);
   fs.mkdirSync(path.join(root, 'tmp'));
@@ -636,7 +726,8 @@ test('a rebase onto a newer base with the same patch carries the review forward'
   git(work, 'checkout', '-q', '-b', 'pr');
   const p1 = commit(work, 'src/a.rs', 'fn step(a) {}\n', 'pr change');
   git(work, 'checkout', '-q', 'main');
-  const m2 = commit(work, 'other.txt', 'unrelated\n', 'main moves');
+  git(work, 'commit', '-q', '--allow-empty', '-m', 'main moves without tree changes');
+  const m2 = git(work, 'rev-parse', 'HEAD');
   git(work, 'checkout', '-q', 'pr');
   git(work, 'rebase', '-q', 'main');
   const p1r = git(work, 'rev-parse', 'HEAD');

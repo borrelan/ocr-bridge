@@ -160,6 +160,9 @@ test('checkpoint discovery admits only owned App summaries and requires complete
     pages.push(page);
     res.setHeader('Content-Type', 'application/json');
     if (mode === 'forged') return res.end(JSON.stringify([human, foreign]));
+    if (mode === 'multiple') return res.end(JSON.stringify([owned, { ...owned, body: body.replace(head, 'c'.repeat(40)) }]));
+    if (mode === 'missing') return res.end(JSON.stringify([owned, { ...owned, body: '<!-- ocr-summary -->' }]));
+    if (mode === 'bound') return res.end(JSON.stringify([{ ...owned, body: body.replace(base, base + ' policy=' + 'd'.repeat(64)) }]));
     if (page === 1) return res.end(JSON.stringify(Array.from({ length: 100 }, () => human)));
     if (mode === 'broken') { res.statusCode = 503; return res.end('{}'); }
     return res.end(JSON.stringify([owned]));
@@ -171,6 +174,11 @@ test('checkpoint discovery admits only owned App summaries and requires complete
   mode = 'owned'; pages.length = 0;
   assert.deepEqual(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), { head, base });
   assert.deepEqual(pages, [1, 2]);
+  mode = 'bound';
+  assert.deepEqual(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), { head, base, policy: 'd'.repeat(64) });
+  for (mode of ['multiple', 'missing']) {
+    assert.equal(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), null, mode);
+  }
   mode = 'broken';
   assert.equal(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), null);
 });
@@ -654,6 +662,16 @@ test('checkpoint: parse from the sticky summary and forward to the Job', () => {
   );
   assert.equal(env.CHECKPOINT_SHA, 'abc1234');
   assert.equal(env.CHECKPOINT_BASE_SHA, 'def5678');
+
+  const policy = 'e'.repeat(64);
+  const head = 'b'.repeat(40), base = 'a'.repeat(40);
+  const marker = `<!-- ocr-checkpoint: ${head} base=${base} policy=${policy} -->`;
+  const checkpoint = parseCheckpoint(marker);
+  assert.deepEqual(checkpoint, { head, base, policy });
+  assert.equal(parseCheckpoint(marker + '\n' + marker), null);
+  assert.equal(parseCheckpoint(marker.replace(policy, 'short')), null);
+  const job = buildJob({ repo: 'o/r', pr: 1, base: 'main', head, token: 't', cfg, checkpoint });
+  assert.deepEqual(job.env.filter(e => e.name === 'CHECKPOINT_POLICY_SHA').map(e => e.value), [policy]);
 
   const plain = buildJob({ repo: 'o/r', pr: 1, base: 'main', head: 'abcdef1234'.padEnd(40, '0'), token: 't', cfg });
   const names = plain.env.map((item) => item.name);

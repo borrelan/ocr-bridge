@@ -547,23 +547,49 @@ test('NFS local-only locks are refused before state is created', { timeout: 1000
   }
 });
 
-test('controller SIGKILL releases native lock and restart recovers without a new container', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
+async function startController(f, holdMs) {
   const childFile = path.join(f.dir, 'controller.mjs');
   const moduleUrl = new URL('./local-runner.mjs', import.meta.url).href;
   await fs.writeFile(childFile, `import {LocalRunner} from ${JSON.stringify(moduleUrl)};
 const runner = new LocalRunner({root:process.env.FAKE_ROOT,image:'review:test',docker:process.env.FAKE_DOCKER,
 requireNfs:false,...${JSON.stringify(workerIdentity)},resolveEnv:async()=>(${JSON.stringify(credentials)})});
+process.once('SIGTERM', async () => { await runner.close(); process.disconnect(); });
 await runner.init(); await runner.enqueue(JSON.parse(process.env.FAKE_JOB));
 await runner.enqueue(${JSON.stringify(job('ocr-after-crash', { pr: 8 }))});
 process.send('queued');
 `);
   const child = fork(childFile, { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { ...process.env,
     FAKE_ROOT: f.root, FAKE_DOCKER: f.docker, FAKE_DOCKER_ROOT: f.daemon,
-    FAKE_JOB: JSON.stringify(job('ocr-crash', { env: [{ name: 'FAKE_HOLD_MS', value: '1200' }] })) } });
+    FAKE_JOB: JSON.stringify(job('ocr-crash', { env: [{ name: 'FAKE_HOLD_MS', value: holdMs }] })) } });
   f.children.push(child);
+  await new Promise(resolve => child.once('message', resolve));
   await until(async () => (await f.events()).some(e => e.type === 'running'));
   assert.equal((await f.read('ocr-after-crash')).status, 'queued');
+  return child;
+}
+
+test('main-only SIGTERM settles the worker before lock release and restart drains the queue once', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const child = await startController(f, '60000');
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  assert.ok(child.kill('SIGTERM'));
+  assert.equal(await exited, 0);
+  const cancelled = await f.read('ocr-crash');
+  assert.equal(cancelled.reason, 'cancelled');
+  assert.ok(!cancelled.cleanupPending);
+  assert.equal((await f.read('ocr-after-crash')).status, 'queued');
+  const runner = f.make();
+  await runner.init();
+  assert.equal((await settled(f, 'ocr-after-crash')).status, 'succeeded');
+  const events = await f.events();
+  assert.equal(events.filter(e => e.type === 'start').length, 2);
+  assert.equal(events.filter(e => e.type === 'rm' && e.args.at(-1) === cancelled.containerId).length, 1);
+  await runner.close();
+});
+
+test('controller SIGKILL releases native lock and restart recovers without a new container', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const child = await startController(f, '1200');
   const exited = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGKILL'); await exited;
   const runner = await until(async () => {
     const next = f.make();
