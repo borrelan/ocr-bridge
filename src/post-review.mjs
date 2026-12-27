@@ -303,7 +303,7 @@ const identityLines = (context) => {
   const head = context.OCR_REVIEWED_HEAD || 'unknown';
   const base = context.OCR_BASE_SHA || 'unknown';
   const from = context.OCR_FROM_REF || 'unknown';
-  const mode = ['full', 'incremental', 'carried'].includes(context.OCR_REVIEW_MODE)
+  const mode = ['full', 'incremental', 'scoped', 'carried'].includes(context.OCR_REVIEW_MODE)
     ? context.OCR_REVIEW_MODE : 'unknown';
   return [
     `Reviewed head: \`${safeInline(head)}\` · Base: \`${safeInline(base)}\``,
@@ -334,6 +334,9 @@ export const buildSummary = ({
   const notices = Array.isArray(data.warnings) ? data.warnings : [];
   const quick = notices.some(w => w?.type === 'quick_review');
   if (quick) lines.push('**Quick review** · Changed hunks and prepared evidence. Request `/review deep` for a full investigation.', '');
+  if (context.OCR_REVIEW_MODE === 'scoped' && /^[1-9][0-9]*$/.test(context.OCR_SCOPED_PATHS)) {
+    lines.push(`**Incremental update** · ${context.OCR_SCOPED_PATHS} unchanged path(s) outside this review. Earlier findings on those paths remain unassessed.`, '');
+  }
   if (unavailableFilters(data).length) {
     lines.push('Finding validation was unavailable. Affected candidates were withheld from publication.', '');
   }

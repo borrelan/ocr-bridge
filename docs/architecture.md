@@ -157,8 +157,10 @@ Mirrors PR-Agent so both can be compared:
   GitHub compares line intervals; Gitea compares the rendered body per path.
 - **Checkpoints.** A fully covered run records
   `<!-- ocr-checkpoint: <head> base=<sha> policy=<digest> -->` in the summary; the next push
-  reviews `<checkpoint>..<head>` when policy and base are unchanged and the checkpoint
-  is a strict ancestor and the delta includes every previously changed path. Otherwise the worker reviews the full range. An applicable full-only
+  requires compatible policy, identical base and strict ancestry. Automatic quick
+  reviews use the push delta or scope the full PR diff to changed and related
+  files. Only fully assessed paths can resolve prior findings. Deep reviews
+  require all prior paths in the delta to narrow. An applicable full-only
   evidence bundle requires the full range. An incomplete review keeps the
   previous owned checkpoint without advancing it.
 - **Docker supersession.** Verify the current provider head before admission

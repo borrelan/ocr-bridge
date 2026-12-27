@@ -46,9 +46,9 @@ const commit = (dir, file, text, message) => {
 };
 
 // Default fixture base has no project rule. Compute its identity from the
-// installed stub, separately from the worker's current environment.
-const fixturePolicy = root => checkpointPolicy(script, path.join(root, 'bin/ocr'), '',
-  { OCR_LLM_MODEL: 'm', OCR_REPORT_STYLE: 'native' });
+// review settings, separately from the worker's current environment.
+const fixturePolicy = () => checkpointPolicy('',
+  { OCR_LLM_MODEL: 'm', OCR_REPORT_STYLE: 'native' }).policy;
 
 // A work repo plus a bare origin; `publish` pushes main and a PR head ref.
 const setup = async (t) => {
@@ -126,7 +126,7 @@ server.listen(0, '127.0.0.1', () => fs.writeFileSync(path.join(root, 'api-port')
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   const githubApi = 'http://127.0.0.1:' + fs.readFileSync(portFile, 'utf8');
-  const policy = await fixturePolicy(root);
+  const policy = fixturePolicy();
   const runOptions = env => ({
       env: {
         PATH: `${bin}:${process.env.PATH}`,
@@ -435,7 +435,7 @@ fs.writeFileSync(args[args.indexOf('--output') + 1], JSON.stringify({status:'com
     ? fs.readFileSync(argvLog, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   return { ...f, base, head, evidenceRoot, evidencePath, bundle, calls,
     inferred: () => fs.existsSync(inferenceLog),
-    env: { BASE_REF: 'main', HEAD_SHA: head, OCR_EVIDENCE_ROOT: evidenceRoot, CHECKPOINT_POLICY_SHA: await fixturePolicy(f.root) } };
+    env: { BASE_REF: 'main', HEAD_SHA: head, OCR_EVIDENCE_ROOT: evidenceRoot, CHECKPOINT_POLICY_SHA: fixturePolicy() } };
 };
 
 test('diverged base binds assessment and evidence to the effective merge-base', async t => {
@@ -972,7 +972,7 @@ test('quick verifier recovery reuses the original session with the same range an
       OCR_LLM_FALLBACK_MODEL:'backup', OCR_MAX_TOKENS_BUDGET:mode==='budget'?'1000':'0' });
     assert.equal(r.posts.length, 1, r.stderr);
     assert.equal(r.status, mode==='success'?0:1, r.stderr);
-    assert.equal(r.posts[0].result.status,mode==='success'?'complete':'partial');
+    assert.equal(r.posts[0].result.status,mode==='success'?'complete':'partial', mode + ': ' + r.stderr);
     assert.equal(f.calls().length, ['stale','budget'].includes(mode)?1:2);
     assert.ok(!r.configs.some(c=>c.includes('backup')));
     const [parent, child] = f.calls();
@@ -1000,4 +1000,49 @@ test('direct cached runs retain distinct bases for the same head', async t => {
   const pins = git(f.root, '--git-dir=' + f.bare, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/ocr-retained');
   assert.deepEqual(pins.split('\n').filter(line => line.endsWith('/base')).map(line => line.split(' ')[0]).sort(),
     [f.base, advanced].sort());
+});
+
+test('quick push reassesses changed code and direct callers but skips unrelated prior files', async t => {
+  const f = await cacheFixture(t);
+  write(f.work, 'src/caller.rs', 'fn call() { price(0); }\n');
+  write(f.work, 'src/unrelated.rs', 'fn independently_reviewed() {}\n');
+  const previous = commit(f.work, 'src/lib.rs', 'fn price(n: i32) -> i32 { n }\n', 'previous PR');
+  const head = commit(f.work, 'src/lib.rs', 'fn price(n: i32) -> i32 { 1/n }\n', 'new contract');
+  f.publish({ 'refs/pull/7/head': head });
+  const policy = checkpointPolicy('',
+    { OCR_LLM_MODEL: 'm', OCR_REPORT_STYLE: 'native', OCR_REVIEW_DEPTH: 'quick' }).policy;
+  const env = f.env('updates', { HEAD_SHA: head, CHECKPOINT_SHA: previous, CHECKPOINT_BASE_SHA: f.base,
+    CHECKPOINT_POLICY_SHA: policy, OCR_REVIEW_DEPTH: 'quick' });
+  const result = f.run(env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.reviews[0], new RegExp('--from ' + f.base + ' '));
+  const rule = JSON.parse(fs.readFileSync(path.join(env.OCR_TMPDIR,'rule.json')));
+  assert.deepEqual(rule.exclude.sort(), ['src/a.rs','src/unrelated.rs']);
+  assert.match(result.stderr, /incremental.*2 unchanged/);
+  reset(f.root);
+  const later = commit(f.work, 'src/new.rs', 'fn independent() {}\n', 'new file');
+  f.publish({ 'refs/pull/7/head': later });
+  const next = f.run({ ...env, ...f.env('later'), HEAD_SHA: later, CHECKPOINT_SHA: head });
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(next.reviews[0], new RegExp('--from ' + head + ' '));
+});
+
+test('quick impact selection protects path identity, imports, reverse calls and reverted files', async t => {
+  const f = await cacheFixture(t);
+  const check = async (previous, head) => {
+    const source = "import { quickScope } from " + JSON.stringify(new URL('./review-context.mjs', import.meta.url).href)
+      + ";console.log(JSON.stringify(await quickScope(...process.argv.slice(1))))";
+    return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', source, f.base, previous, head],
+      { cwd: f.work, encoding: 'utf8' }));
+  };
+  write(f.work, 'src/Price.js', 'export function other() {}\n');
+  write(f.work, 'src/cost.js', 'export function cost() { return 1 }\n');
+  write(f.work, 'src/consumer.js', "import value from './price.js';\n");
+  write(f.work, 'src/*.js', 'export const wildcard = 0;\n');
+  const prior = commit(f.work, 'src/price.js', 'export default 0;\n', 'previous');
+  const head = commit(f.work, 'src/price.js', 'export default cost();\n', 'update');
+  assert.deepEqual(await check(prior,head), { mode: 'scoped', exclude: ['src/a.rs'] });
+  git(f.work, 'rm', 'src/price.js');
+  git(f.work, 'commit', '-qm', 'revert addition');
+  assert.deepEqual(await check(head,git(f.work,'rev-parse','HEAD')), { mode: 'delta' });
 });

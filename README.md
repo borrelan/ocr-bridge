@@ -42,7 +42,7 @@ OpenAI-compatible LLM endpoint (vLLM, LiteLLM, MLflow AI Gateway, Ollama Cloud,
   PR title and description as `--background` context, fallback model,
   incremental comments, sticky summary.
 - **Incremental across pushes**: a fully covered review records a checkpoint,
-  and the next push reviews only the commits since it. Outdated bot threads
+  and the next automatic quick review targets changes and related PR files. Outdated bot threads
   can be resolved automatically (GitHub).
 - **Reviews converge**: nits inline on the first review only, no re-review
   of an unchanged rebase, and a severity rubric for Important findings
@@ -255,19 +255,21 @@ so a PR that takes five pushes pays for five full reviews.
 2. On the next `pull_request` event the receiver reads that marker and passes
    `CHECKPOINT_SHA`, `CHECKPOINT_BASE_SHA` and `CHECKPOINT_POLICY_SHA` to the Job. A manual `/review`
    never gets a checkpoint.
-3. The worker recomputes the policy digest from its script, OCR executable,
-   configured CLI version, trusted base rule entry and review settings including
-   model, effort, language, scope and PR background. Legacy markers without a
-   digest, policy changes and same-head retries require a full comparison.
-4. Incremental review also requires that the base ref still resolves to the recorded base,
-   the fetched head is the webhook head, and the checkpoint is an ancestor of
-   the head (`git merge-base --is-ancestor`). The new delta must include every
-   previously changed path. Without a trusted dependency graph, an omitted
-   caller or dependency could have become invalid. Otherwise it logs
-   `checkpoint … unusable; reviewing the full range`.
-
-Fail-closed is the point: a force-push, a merge from the base branch, a
-partial run or a missing marker all fall back to a full review.
+3. A versioned compatibility contract binds the trusted base rule, analyzer image,
+   model, effort, language, scope, PR background and other review settings.
+   Compatible rebuilds preserve it. Bump the contract in `checkpointPolicy`
+   when a release changes assessment semantics. Only explicitly identified
+   predecessors can migrate byte-based checkpoints with matching inputs.
+4. The base must match, the requested head must be current and the checkpoint
+   must be a strict ancestor. Otherwise the worker reviews the full PR.
+5. Automatic quick updates compare the push and current PR diffs. Independent
+   additions can use the push range. To revisit existing hunks or likely callers
+   and dependencies, the worker keeps the full comparison and its analyzer
+   evidence and excludes unrelated paths from model selection. Declaration,
+   call and import matches are hints. Dynamic dispatch and transitive effects
+   may require a manual `/review deep`. Reverted paths use the push range.
+   Ambiguous paths or oversized comparisons fall back to a full review.
+   Deep mode retains full comparison unless the delta covers all prior paths.
 
 ### Resolving outdated threads
 

@@ -156,23 +156,19 @@ test('malformed policy and traversal history fail before native invocation', asy
 });
 
 
-test('checkpoint policy follows worker, CLI, trusted rules and review settings without credentials', async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ocr-policy-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const worker = path.join(dir, 'worker'), cli = path.join(dir, 'cli');
-  await fs.writeFile(worker, 'worker');
-  await fs.writeFile(cli, 'cli');
-  const current = await checkpointPolicy(worker, cli, 'rule', {});
+test('checkpoint policy follows review semantics across compatible worker and CLI rebuilds', () => {
+  const current = checkpointPolicy('rule', {}).policy;
   assert.match(current, /^[a-f0-9]{64}$/);
-  assert.equal(await checkpointPolicy(worker, cli, 'rule', { GIT_TOKEN: 'fixture',
-    OCR_LLM_TOKEN: 'fixture', OCR_CONCURRENCY: '8', OCR_JOB_NAME: 'another-job' }), current);
+  const env = { CHECKPOINT_POLICY_SHA: current, GIT_TOKEN: 'fixture',
+    OCR_LLM_TOKEN: 'fixture', OCR_CONCURRENCY: '8', OCR_JOB_NAME: 'another-job' };
+  assert.equal(checkpointPolicy('rule', env).compatible, true);
   for (const key of ['OCR_EFFORT', 'OCR_LLM_MODEL', 'OCR_EXCLUDE', 'OCR_INCLUDE', 'OCR_BACKGROUND',
-    'OCR_SEVERITY_RUBRIC', 'OCR_LANGUAGE', 'OCR_INSTRUCTION', 'OCR_ANALYSIS', 'OCR_BRIDGE_CLI_VERSION']) {
-    assert.notEqual(await checkpointPolicy(worker, cli, 'rule', { [key]: 'different' }), current, key);
+    'OCR_SEVERITY_RUBRIC', 'OCR_LANGUAGE', 'OCR_INSTRUCTION', 'OCR_ANALYSIS', 'OCR_BRIDGE_CLI_VERSION',
+    'OCR_REVIEW_DEPTH', 'OCR_ANALYSIS_IMAGE']) {
+    assert.equal(checkpointPolicy('rule', { ...env, [key]: 'different' }).compatible, false, key);
   }
-  assert.notEqual(await checkpointPolicy(worker, cli, 'new-rule', {}), current);
-  assert.notEqual(await checkpointPolicy(worker, worker, 'rule', {}), current);
-  assert.notEqual(await checkpointPolicy(cli, cli, 'rule', {}), current);
+  assert.equal(checkpointPolicy('new-rule', env).compatible, false);
+  assert.equal(checkpointPolicy('rule', {}).compatible, false);
 });
 
 test('private questions bind exact comparison and augment only their own resolved file', async t => {

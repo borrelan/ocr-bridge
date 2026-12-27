@@ -299,19 +299,21 @@ patch_id() {
 
 # The trusted base, never the PR checkout, supplies project policy.
 BASE_RULE="$(git ls-tree "$BASE_SHA" -- .opencodereview/rule.json)"
-OCR_CHECKPOINT_POLICY_SHA="$(node --input-type=module - "$WORKER" "$(command -v ocr)" "$BASE_RULE" <<'POLICY'
+policy_result="$(node --input-type=module - "$WORKER" "$BASE_RULE" <<'POLICY'
 import { pathToFileURL } from 'node:url';
-const [worker, cli, rule] = process.argv.slice(2);
+const [worker, rule] = process.argv.slice(2);
 const { checkpointPolicy } = await import(new URL('./review-context.mjs', pathToFileURL(worker)));
-process.stdout.write(await checkpointPolicy(worker, cli, rule));
+const { policy, compatible } = checkpointPolicy(rule);
+process.stdout.write(policy + ' ' + compatible);
 POLICY
 )"
+read -r OCR_CHECKPOINT_POLICY_SHA compatible <<<"$policy_result"
 export OCR_CHECKPOINT_POLICY_SHA
 
 # Legacy, stale and same-head markers must never shrink a full comparison.
 if [[ ! ${CHECKPOINT_SHA:-} =~ ^[0-9a-f]{40}$ || ! ${CHECKPOINT_BASE_SHA:-} =~ ^[0-9a-f]{40}$ ||
-      ${CHECKPOINT_SHA:-} == "$REVIEWED_HEAD" || ${CHECKPOINT_POLICY_SHA:-} != "$OCR_CHECKPOINT_POLICY_SHA" ||
-      ${OCR_MANUAL_REVIEW:-} == true ]]; then
+      ${CHECKPOINT_SHA:-} == "$REVIEWED_HEAD" || $compatible != true ||
+      ${OCR_MANUAL_REVIEW:-} == true ]] || is_off "${OCR_CHECKPOINT:-true}"; then
   unset CHECKPOINT_SHA CHECKPOINT_BASE_SHA CHECKPOINT_POLICY_SHA
 fi
 
@@ -355,7 +357,7 @@ if ! is_off "${OCR_SKIP_UNCHANGED_REBASE:-true}" \
   fi
 fi
 
-# Without a trusted dependency graph we cannot exclude a prior path from
+# Deep mode keeps its conservative fallback. We cannot exclude a prior path from
 # review when its caller or dependency may have changed. Compare raw names
 # byte-for-byte, including both sides of renames. Git errors force full review.
 covers_prior_paths() {
@@ -376,6 +378,9 @@ PATHS
 # fetched, and the checkpoint is an ancestor. Anything else falls back to the
 # full merge-base range (fail-closed).
 FROM_REF="origin/${BASE_REF}"
+FULL_FROM_SHA="$("${COMMAND[@]}" git merge-base --end-of-options "$BASE_SHA" "$REVIEWED_HEAD")"
+scope=full
+unset OCR_SCOPED_PATHS
 if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
   && [ "$BASE_SHA" = "${CHECKPOINT_BASE_SHA}" ] && [ "$REVIEWED_HEAD" = "$HEAD_SHA" ]; then
   if [ -n "${OCR_GIT_CACHE_DIR:-}" ]; then
@@ -384,18 +389,37 @@ if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
     "${COMMAND[@]}" git fetch -q --no-tags origin "${CHECKPOINT_SHA}" >/dev/null 2>&1 || true
   fi
   if git cat-file -e "${CHECKPOINT_SHA}^{commit}" 2>/dev/null \
-    && git merge-base --is-ancestor "${CHECKPOINT_SHA}" "$REVIEWED_HEAD" 2>/dev/null \
-    && covers_prior_paths; then
+    && git merge-base --is-ancestor "${CHECKPOINT_SHA}" "$REVIEWED_HEAD"; then
+    if [ "$OCR_REVIEW_DEPTH" = quick ]; then
+      scope="$(node --input-type=module - "$WORKER_DIR/review-context.mjs" "$FULL_FROM_SHA" "$CHECKPOINT_SHA" "$REVIEWED_HEAD" "$TMPD" <<'SCOPE'
+import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const [module, base, previous, head, tmp] = process.argv.slice(2);
+const { quickScope } = await import(pathToFileURL(module));
+try {
+  const { mode, exclude } = await quickScope(base, previous, head);
+  if (exclude) fs.writeFileSync(tmp + '/scope.json', JSON.stringify(exclude), { mode: 0o600, flag: 'wx' });
+  process.stdout.write(mode);
+} catch {
+  console.error('[ocr-job] impact comparison unavailable; reviewing the full range');
+  process.stdout.write('full');
+}
+SCOPE
+)"
+    elif covers_prior_paths; then
+      scope=delta
+    fi
+  fi
+  if [ "$scope" = delta ]; then
     FROM_REF="${CHECKPOINT_SHA}"
     log "incremental review from checkpoint ${CHECKPOINT_SHA}"
-  else
+  elif [ "$scope" = full ]; then
     log "checkpoint ${CHECKPOINT_SHA} unusable; reviewing the full range"
   fi
 fi
 
 # The trusted base tip owns policy/checkpoint eligibility; the merge-base owns
 # the exact comparison consumed by native OCR, evidence and publication.
-FULL_FROM_SHA="$("${COMMAND[@]}" git merge-base --end-of-options "$BASE_SHA" "$REVIEWED_HEAD")"
 EFFECTIVE_BASE="$("${COMMAND[@]}" git merge-base --end-of-options "$FROM_REF" "$REVIEWED_HEAD")"
 EVIDENCE_ARGS=()
 if [ -n "${OCR_COLLECTION_DIR:-}" ]; then
@@ -471,7 +495,12 @@ fi
 export OCR_FROM_REF="$FROM_REF"
 export OCR_FROM_SHA="$EFFECTIVE_BASE"
 export OCR_REVIEW_MODE=full
-[ "$FROM_REF" = "${CHECKPOINT_SHA:-}" ] && export OCR_REVIEW_MODE=incremental
+export OCR_FULL_FROM_SHA="$FULL_FROM_SHA"
+if [ "$scope" = scoped ]; then
+  export OCR_REVIEW_MODE=scoped
+elif [ "$FROM_REF" = "${CHECKPOINT_SHA:-}" ]; then
+  export OCR_REVIEW_MODE=incremental
+fi
 
 log "reviewing ${REPO}#${PR_NUMBER} (${FROM_REF}...${HEAD_SHA})"
 
@@ -553,6 +582,24 @@ else
   OCR_REVIEW_POLICY_SHA="$(node -e 'const fs=require("node:fs"),c=require("node:crypto"); process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$TMPD/rule.json")"
 fi
 export OCR_REVIEW_POLICY_SHA
+
+# Apply per-push selection after hashing trusted policy. Only these jobs
+# reassess the full PR diff for each selected path using full-range evidence.
+if [ "$scope" = scoped ]; then
+  OCR_SCOPED_PATHS="$(node --input-type=module - "$TMPD" <<'SCOPED'
+import fs from 'node:fs';
+const dir = process.argv[2];
+const file = dir + '/rule.json';
+const rules = JSON.parse(fs.readFileSync(file));
+const excluded = JSON.parse(fs.readFileSync(dir + '/scope.json'));
+rules.exclude = [...new Set([...(rules.exclude || []), ...excluded])];
+fs.writeFileSync(file, JSON.stringify(rules));
+process.stdout.write(String(excluded.length));
+SCOPED
+)"
+  export OCR_SCOPED_PATHS
+  log "incremental review from checkpoint $CHECKPOINT_SHA; $OCR_SCOPED_PATHS unchanged paths outside update"
+fi
 
 # Requirement/business context (PR title + description) goes through
 # `--background`, which OCR injects into the plan and main prompts. The receiver

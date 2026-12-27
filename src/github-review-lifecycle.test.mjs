@@ -360,3 +360,17 @@ test('legacy history escapes publisher prose once and preserves literal entity t
   assert.match(state.reports[0].body, /a &lt; b &amp; c &gt; d and literal &amp;lt; plus &lt;script&gt;/);
   assert.doesNotMatch(state.reports[0].body, /<script>/);
 });
+
+test('scoped push resolves only a fully reassessed file and preserves the other thread', async t => {
+  const { state, publish } = await scenario(t);
+  await publish([A,B]);
+  const update = { mode: 'scoped', paths: [A.path], env: { OCR_FULL_FROM_SHA: BASE, OCR_SCOPED_PATHS: '1' } };
+  await publish([], { ...update, sequence: 2, failed: [A.path] });
+  assert.ok(stateOf(state).items.every(item => item.state === 'open'));
+  await publish([], { ...update, sequence: 3 });
+  const items = stateOf(state).items;
+  assert.equal(items.find(item => item.finding.path === A.path).state, 'resolved');
+  assert.equal(items.find(item => item.finding.path === B.path).state, 'open');
+  assert.equal(state.comments.length, 2);
+  assert.match(state.reports[0].body, /1 unchanged path/);
+});

@@ -69,7 +69,7 @@ The runner supplies these existing/environment metadata fields:
 | `OCR_BASE_SHA` | Actual base commit |
 | `OCR_FROM_REF` | Effective starting ref used by OCR |
 | `OCR_FROM_SHA` | Resolved starting commit; required to admit behavior analysis |
-| `OCR_REVIEW_MODE` | `full`, `incremental`, or `carried` |
+| `OCR_REVIEW_MODE` | `full`, `incremental` (push delta), `scoped` (full PR diff on selected paths), or `carried` |
 | `OCR_GITHUB_APP_ID` | Public positive numeric App ID used to establish comment ownership |
 | `OCR_BOT_LOGIN` | Exact REST bot login, including `[bot]`, for responses lacking App metadata |
 | `GITEA_BOT_LOGIN` | Exact Gitea account login; resolved through authenticated `/user` when unset |
@@ -229,7 +229,7 @@ therefore keeps its thread and gains a link to its latest reviewed source locati
 The report records new, open, updated, resolved, reopened and not-rechecked
 findings. Resolution means a finding was absent from a complete full review that
 covered its file under the same base and review policy. It does not claim execution
-of a fix. Partial, incremental, failed, waived, excluded or unassessed work cannot
+of a fix. Scoped runs require the full merge-base comparison for each reassessed path. Partial, delta-only, failed, waived, excluded or unassessed work cannot
 clear historical findings merely by omitting them. A recurrence reuses the original
 logical identity and thread. Replaying the same run does not count another recurrence.
 

@@ -20,8 +20,10 @@ export function lifecycleContext(data, env = process.env) {
   const startedAt = Number(env.OCR_JOB_STARTED_AT);
   if (env.OCR_PUBLICATION_SERIALIZED !== '1' || !sha(head) || !sha(base) || env.HEAD_SHA !== head
       || !sha(env.OCR_FROM_SHA)
-      || !['full', 'incremental'].includes(env.OCR_REVIEW_MODE)
+      || !['full', 'incremental', 'scoped'].includes(env.OCR_REVIEW_MODE)
       || !Number.isSafeInteger(startedAt) || startedAt <= 0) return null;
+  if (env.OCR_REVIEW_MODE === 'scoped' && env.OCR_FROM_SHA !== env.OCR_FULL_FROM_SHA)
+    throw fault('assessment_range_mismatch');
   if (input && (input.resolved_head !== head || input.resolved_base !== env.OCR_FROM_SHA)) throw fault('assessment_range_mismatch');
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(env.REPO || '')
       || !/^[1-9][0-9]*$/.test(env.PR_NUMBER || '')) throw fault('invalid_scope');
@@ -96,7 +98,8 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
   const plan = planLifecycle({ previous: history.ledger, findings: findings.admitted,
     context: { repo: scopeRepo, pr: scopePr, head, base, runId, startedAt, policySha },
     coveredPaths: [...coverage.coveredPaths],
-    allowResolution: context.assessed && reportStatus(data) === 'Complete' && coverage.complete && context.mode === 'full',
+    allowResolution: context.assessed && reportStatus(data) === 'Complete' && coverage.complete
+      && (context.mode === 'full' || context.mode === 'scoped'),
     legacyComments: comments });
   const ledger = plan.ledger;
   const entries = new Map(ledger.items.map(item => [item.id, item]));

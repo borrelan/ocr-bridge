@@ -3,27 +3,96 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-// Hash trusted worker inputs before deciding whether to narrow the comparison.
+// Bump the contract for incompatible reviewer, analyzer or selection semantics.
+// Ordinary packaging, logging and executable rebuilds preserve assessments.
 // Exclude credentials, transient paths, scheduling and prior finding context.
-export async function checkpointPolicy(worker, cli, baseRule, env = process.env) {
+export function checkpointPolicy(baseRule, env = process.env) {
   const settings = ['OCR_INCLUDE', 'OCR_EXCLUDE', 'OCR_SEVERITY_RUBRIC', 'OCR_INSTRUCTION',
     'OCR_BACKGROUND', 'OCR_ANALYSIS_IMAGE', 'OCR_REVIEW_DEPTH', 'OCR_EFFORT', 'OCR_LANGUAGE', 'OCR_ANALYSIS', 'OCR_REPORT_STYLE',
     'OCR_LLM_MODEL', 'OCR_LLM_FALLBACK_MODEL', 'OCR_LLM_PROTOCOL', 'OCR_MAX_TOOLS',
     'OCR_MAX_TOKENS', 'OCR_BRIDGE_CLI_VERSION'].map(key => [key, env[key] || (key === 'OCR_REVIEW_DEPTH' ? 'deep' : '')]);
-  const hashes = [];
-  for (const file of [worker, cli]) {
-    const hash = createHash('sha256');
-    for await (const chunk of createReadStream(file)) hash.update(chunk);
-    hashes.push(hash.digest('hex'));
-  }
-  return createHash('sha256').update(JSON.stringify([1, hashes, baseRule, settings])).digest('hex');
+  const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  // Migrate only the three deployed v1 worker/CLI pairs. Recompute each
+  // with current settings and trusted rule. Retire with the next contract bump.
+  const oldCli = 'dd3d3f91b0f2063c12401707b557a19a7bfe289768313bba49d12ebe34f50dd5';
+  const predecessors = [
+    ['453f606392f34572f94f2213dd86bc831e1c9e9200148eea74735df9d1af7011', oldCli],
+    ['cde10545f9894d08bd973bdbf70e8939369db819e29cfd42cbdb4f62a744e55c', oldCli],
+    ['a6d87eba0e0466bb69dafbaa3de942e772cc9b0f97ae83a5322da09baf435823',
+      'd2ceeb19c8895f7fbdd9766c2fbaf829bcb7c1eb3880338662021e2ff2378af3'],
+  ];
+  const policy = hash([2, baseRule, settings]);
+  const previous = env.CHECKPOINT_POLICY_SHA;
+  return { policy, compatible: previous === policy
+    || predecessors.some(pair => previous === hash([1, pair, baseRule, settings])) };
 }
 
 const execute = promisify(execFile);
+
+// Git supplies both path identity and source bytes. Never execute project hooks,
+// text converters or external diff drivers. Ambiguous input widens the review.
+async function changedSources(from, to) {
+  const diff = async option => (await execute('git', ['diff', '--no-ext-diff', '--no-textconv',
+    '--no-renames', '--no-color', '--no-relative', '--ignore-submodules=none', ...option, from, to, '--'],
+  { maxBuffer: 16 * 1024 * 1024, timeout: 30000, encoding: 'utf8' })).stdout;
+  const names = (await diff(['--name-only', '-z'])).split('\0').slice(0, -1);
+  if (!names.length) return new Map();
+  const patches = (await diff(['--unified=0'])).split(/^diff --git /m).slice(1);
+  if (patches.length !== names.length || names.some(n => /[^ -~]/.test(n))) throw new Error('ambiguous diff');
+  return new Map(names.map((file, i) => [file, patches[i].split('\n')
+    .filter(line => /^(?:[+-]|@@ )/.test(line) && !/^(?:---|\+\+\+) /.test(line)).join('\n')]));
+}
+
+// A shared declaration/use or import is a reason to include the prior hunk.
+// These are conservative spelling leads, not proof of a resolved call graph.
+function references(source) {
+  const names = new Set(), declarations = new Set(), imports = new Set();
+  for (const m of source.matchAll(/\b([A-Za-z_$][\w$]*)\s*\(/g)) names.add(m[1]);
+  for (const m of source.matchAll(/\b(?:function|func|fn|def|class|interface|struct|type|enum|const|let|var)\s+([A-Za-z_$][\w$]*)/g))
+    declarations.add(m[1]);
+  for (const m of source.matchAll(/\b(?:from|import|require|use|mod)\b[ \t]*\(?[ \t]*['"]?([\w.:/@-]+)/g)) {
+    const leaf = m[1].split(/[:/]/).pop();
+    if (leaf) imports.add(leaf.replace(/\.[^.]+$/, ''));
+  }
+  return { names, declarations, imports };
+}
+
+export async function quickScope(base, previous, head) {
+  const delta = await changedSources(previous, head);
+  if (!delta.size) return { mode: 'full' };
+  const current = await changedSources(base, head);
+  const touched = new Set([...delta.keys()].map(name => name.toLowerCase()));
+  const stem = file => path.basename(file, path.extname(file));
+  const modules = new Set([...delta.keys()].map(stem));
+  const updated = references([...delta.values()].join('\n'));
+  const overlaps = (a, b) => { for (const name of a) if (b.has(name)) return true; return false; };
+  const exclude = [];
+  let related = false;
+  for (const [file, patch] of current) {
+    if (touched.has(file.toLowerCase())) continue;
+    const prior = references(patch);
+    if (updated.imports.has(stem(file)) || overlaps(prior.imports, modules)
+        || overlaps(prior.names, updated.declarations) || overlaps(updated.names, prior.declarations)) {
+      related = true;
+    } else exclude.push(file);
+  }
+  // If a path was reverted, the full PR diff cannot represent the update.
+  // Preserve its delta instead of claiming the missing file was reassessed.
+  if ([...delta.keys()].some(name => !current.has(name))) return { mode: 'delta' };
+  if (!related && ![...delta.keys()].some(name => current.get(name) !== delta.get(name))) return { mode: 'delta' };
+  if (!exclude.length) return { mode: 'full' };
+  // Native exclusion globs are case insensitive. Never hide a changed or
+  // related sibling, or interpret a repository name as a glob.
+  const skipped = new Set(exclude);
+  const kept = new Set([...current.keys()].filter(n => !skipped.has(n)).map(n => n.toLowerCase()));
+  const safe = exclude.filter(n => !kept.has(n.toLowerCase()) && /^[\w./ @+-]+$/.test(n));
+  return safe.length ? { mode: 'scoped', exclude: safe } : { mode: 'full' };
+}
+
+
 const MAX_UNICODE = 0x10ffff;
 const MESSAGES = {
   review_context_invalid_rule: 'Review context policy was invalid.',
