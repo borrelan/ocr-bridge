@@ -630,6 +630,24 @@ test('a preparation command-substitution failure publishes once from the owning 
   assert.equal(r.posts[0].result.warnings[0].code, 'review_preparation_failed');
 });
 
+test('quick review isolates the initial diff and only an explicit manual deep command opts in', async t => {
+  const { root, work, publish, run } = await setup(t);
+  fs.mkdirSync(path.join(root, 'tmp'));
+  const base = commit(work, 'base.txt', 'base\n', 'base');
+  const head = commit(work, 'src/a.rs', 'fn a() {}\n', 'change');
+  publish({ 'refs/heads/main': base, 'refs/pull/7/head': head });
+  const env = { BASE_REF: 'main', HEAD_SHA: head, OCR_REVIEW_DEPTH: 'quick', OCR_ANALYSIS: 'true', OCR_EFFORT: 'high' };
+  for (const [manual, instruction, deep] of [['false', 'deep', false], ['true', 'deeper', false], ['true', 'deep check callers', true]]) {
+    const result = run({ ...env, OCR_MANUAL_REVIEW: manual, OCR_INSTRUCTION: instruction });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.reviews[0].includes('--quick'), !deep);
+    assert.equal(result.reviews[0].includes('--effort high'), deep);
+    assert.equal(result.reviews[0].includes('--analysis'), deep);
+    reset(root);
+  }
+  assert.equal(run({ ...env, OCR_REVIEW_DEPTH: 'typo' }).status, 2);
+});
+
 test('extended reporting is explicit and native keeps the original analysis workload', async (t) => {
   const { root, work, publish, run } = await setup(t);
   fs.mkdirSync(path.join(root, 'tmp'));

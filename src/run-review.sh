@@ -23,6 +23,17 @@ for option in "$@"; do
     *) log 'unsupported option (use --extended or --native)'; exit 2 ;;
   esac
 done
+export OCR_REVIEW_DEPTH="${OCR_REVIEW_DEPTH:-deep}"
+case "$OCR_REVIEW_DEPTH" in
+  quick)
+    if [[ ${OCR_MANUAL_REVIEW:-} == true && ${OCR_INSTRUCTION:-} =~ ^deep([[:space:]]|$) ]]; then
+      export OCR_REVIEW_DEPTH=deep
+    else
+      export OCR_RESOLVE_OUTDATED=off
+    fi ;;
+  deep) ;;
+  *) log 'invalid OCR_REVIEW_DEPTH (use quick or deep)'; exit 2 ;;
+esac
 export OCR_REPORT_STYLE="${OCR_REPORT_STYLE:-native}"
 case "$OCR_REPORT_STYLE" in
   native) DEFAULT_ANALYSIS=false ;;
@@ -469,7 +480,8 @@ const rubric = /^(false|0|no)$/i.test(rubricSetting)
 // OCR applies the first rule whose path matches a file, so text meant for
 // every file (the rubric, a manual `/review <instruction>`) is appended to each
 // rule and to a trailing catch-all for files no rule covers.
-const shared = [rubric, (process.env.OCR_INSTRUCTION || "").trim()].filter(Boolean).join("\n\n");
+const scope = process.env.OCR_REVIEW_DEPTH === "quick" ? "Quick review of changed hunks only. List open questions separately." : "";
+const shared = [scope, rubric, (process.env.OCR_INSTRUCTION || "").trim()].filter(Boolean).join("\n\n");
 const rules = (Array.isArray(base.rules) ? base.rules : []).map((entry) => (
   shared && entry && typeof entry === "object"
     ? { ...entry, rule: [entry.rule, shared].filter(Boolean).join("\n\n") }
@@ -524,12 +536,14 @@ fi
 # defaults still apply otherwise (effort=medium, task timeout=15 min scaled by
 # effort, no token budget, template tool-round cap).
 TUNING_ARGS=()
-if [ "${OCR_ANALYSIS:-$DEFAULT_ANALYSIS}" = true ]; then
+if [ "$OCR_REVIEW_DEPTH" = quick ]; then
+  TUNING_ARGS+=(--quick)
+elif [ "${OCR_ANALYSIS:-$DEFAULT_ANALYSIS}" = true ]; then
   TUNING_ARGS+=(--analysis)
   [ -n "${OCR_ANALYSIS_MAX_TOKENS_BUDGET:-}" ] \
     && TUNING_ARGS+=(--analysis-max-tokens-budget "${OCR_ANALYSIS_MAX_TOKENS_BUDGET}")
 fi
-[ -n "${OCR_EFFORT:-}" ] && TUNING_ARGS+=(--effort "${OCR_EFFORT}")
+[ "$OCR_REVIEW_DEPTH" = deep ] && [ -n "${OCR_EFFORT:-}" ] && TUNING_ARGS+=(--effort "${OCR_EFFORT}")
 [ -n "${OCR_TASK_TIMEOUT:-}" ] && TUNING_ARGS+=(--timeout "${OCR_TASK_TIMEOUT}")
 [ -n "${OCR_MAX_TOKENS_BUDGET:-}" ] && TUNING_ARGS+=(--max-tokens-budget "${OCR_MAX_TOKENS_BUDGET}")
 [ -n "${OCR_MAX_TOKENS:-}" ] && TUNING_ARGS+=(--max-tokens "${OCR_MAX_TOKENS}")

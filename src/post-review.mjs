@@ -329,6 +329,9 @@ export const buildSummary = ({
   const filesLine = `Files: ${files.selected} selected · ${files.completed} completed · ${files.reused} reused`
     + ` · ${files.failed} failed · ${files.waived} waived · ${files.excluded} excluded.`;
   const lines = [MARKER, '### 🤖 OpenCodeReview', ''];
+  const notices = Array.isArray(data.warnings) ? data.warnings : [];
+  const quick = notices.some(w => w?.type === 'quick_review');
+  if (quick) lines.push('**Quick review** · Changed hunks and prepared evidence. Request `/review deep` for a full investigation.', '');
   if (unavailableFilters(data).length) {
     lines.push('Finding validation was unavailable. Affected candidates were withheld from publication.', '');
   }
@@ -373,7 +376,13 @@ export const buildSummary = ({
     if (incomplete.length > MAX_DETAILS) lines.push(`- …and ${incomplete.length - MAX_DETAILS} more`);
     lines.push('', '</details>');
   }
-  const warnings = [...(Array.isArray(data.warnings) ? data.warnings : []), ...publicationWarnings];
+  const questions = notices.filter(w => w?.type === 'investigation_needed');
+  if (questions.length) {
+    lines.push('', '#### Questions for deeper review', '');
+    for (const q of questions.slice(0, MAX_DETAILS)) lines.push(`- \`${safeInline(q.file)}\` — ${safeInline(q.message)}`);
+    if (questions.length > MAX_DETAILS) lines.push(`- …and ${questions.length - MAX_DETAILS} more`);
+  }
+  const warnings = [...notices.filter(w => !['quick_review', 'investigation_needed'].includes(w?.type)), ...publicationWarnings];
   if (warnings.length > 0) {
     lines.push('', '<details><summary>Reviewer warnings</summary>', '');
     for (const warning of warnings.slice(0, MAX_DETAILS)) {

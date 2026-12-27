@@ -802,6 +802,19 @@ const renderReport = (data, extra = {}) => buildSummary({
   data, admitted: data.comments || [], posted: 0, total: data.comments?.length || 0,
   failed: [], deferred: [], suppressed: 0, ...extra,
 });
+test('quick review displays unresolved questions separately from recommendations', () => {
+  const summary = renderReport({ comments: [], warnings: [
+    { type: 'quick_review', message: 'Quick review' },
+    { type: 'investigation_needed', file: 'lib.ts', message: 'Does <input> reach the caller?' },
+    { type: 'ordinary', message: 'Existing warning' },
+  ] });
+  assert.match(summary, /Questions for deeper review/);
+  assert.match(summary, /lib.ts.*Does &lt;input&gt; reach the caller/);
+  assert.match(summary, /Existing warning/);
+  assert.equal(summary.split('Does &lt;input&gt;').length, 2);
+  assert.match(summary, /\/review deep/);
+});
+
 const publishedSummary = (api) => JSON.parse(api.received.find((r) =>
   ['PATCH', 'POST'].includes(r.method) && r.url.includes('/issues/')).body).body;
 const fixturePoster = async (t, data, options = {}, env = {}, rejects = false) => {

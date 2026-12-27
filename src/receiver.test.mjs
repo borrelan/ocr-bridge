@@ -697,7 +697,7 @@ test('job spec: review tuning knobs are forwarded when set', () => {
     deadlineSeconds: 3600,
   };
   const keys = {
-    OCR_EFFORT: 'high',
+    OCR_REVIEW_DEPTH: 'quick', OCR_EFFORT: 'high',
     OCR_TASK_TIMEOUT: '20',
     OCR_MAX_TOKENS_BUDGET: '3000000',
     OCR_MAX_TOKENS: '100000',

@@ -51,6 +51,20 @@ OpenAI-compatible LLM endpoint (vLLM, LiteLLM, MLflow AI Gateway, Ollama Cloud,
   are listed in the summary, with the reason.
 - **Metrics**: webhooks, jobs, reviews, tokens, findings, duration.
 
+## Quick and deep reviews
+
+With a compatible fork worker, set `OCR_REVIEW_DEPTH=quick` on the receiver
+to review grouped changed hunks first. The worker forwards pinned evidence
+when available. Provision analyzer reports separately. Quick reviews keep
+finding validation, list questions separately, and disable thread resolution.
+They do not run interactive searches, a second pass or the optional walkthrough.
+
+A trusted reviewer can request `/review deep` followed by optional guidance
+on the PR. This starts a new full-range investigation at the current head
+using the configured effort and Analysis settings. Recheck the head before
+relying on earlier questions. Both modes retain the normal publication guards.
+Existing installations default to `deep` until explicitly switched.
+
 ## Contents
 
 - [Quick start](#quick-start)
