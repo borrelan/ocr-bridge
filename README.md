@@ -54,10 +54,18 @@ OpenAI-compatible LLM endpoint (vLLM, LiteLLM, MLflow AI Gateway, Ollama Cloud,
 ## Quick and deep reviews
 
 With a compatible fork worker, set `OCR_REVIEW_DEPTH=quick` on the receiver
-to review grouped changed hunks first. The worker forwards pinned evidence
-when available. Provision analyzer reports separately. Quick reviews keep
-finding validation, list questions separately, and disable thread resolution.
-They do not run interactive searches, a second pass or the optional walkthrough.
+to review grouped changed hunks first. For Docker, set `OCR_JOB_IMAGE` and
+`OCR_ANALYSIS_IMAGE` to local immutable `sha256:` image IDs and `OCR_DOCKER` to
+the absolute Docker CLI path. The job image must contain a trusted native OCR
+binary with source-only collection support. Docker quick mode requires these
+settings. Kubernetes still uses separately provisioned evidence.
+
+The Docker runner starts a trusted collector for the selected commit range.
+Only that collector receives the Docker socket. Treat the job image as
+host-privileged software. Review workers and source analyzers have no socket.
+Collection failure stops the review before inference. Quick review separates
+unresolved questions, disables thread resolution and skips the second sweep
+and walkthrough. Its independent verifier can request targeted reads.
 
 A trusted reviewer can request `/review deep` followed by optional guidance
 on the PR. This starts a new full-range investigation at the current head

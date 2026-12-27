@@ -1,5 +1,6 @@
 // Durable, single-owner Docker scheduler. root must already exist on NFS.
 // The receiver owns job construction, credentials, posting policy and image.
+import { collectForWorker, cleanupCollection } from './source-collection.mjs';
 import fs from 'node:fs/promises';
 import { constants as fsFlags } from 'node:fs';
 import path from 'node:path';
@@ -16,7 +17,7 @@ const META_LIMIT = 128 * 1024;
 const SECRET = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIALS?|API_KEY|ACCESS_KEY)(?:$|_)/i;
 const FIXED = { HOME: '/tmp/ocr-home', OCR_HOME: '/tmp/ocr-home', OCR_TMPDIR: '/tmp',
   TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '', OCR_JOB_NAME: '', OCR_JOB_STARTED_AT: '',
-  OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '' };
+  OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '', OCR_COLLECTION_DIR: '', OCR_ANALYSIS_IMAGE: '' };
 const plain = v => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 const validJobName = name => typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(name);
 const validRef = v => typeof v === 'string' && v.length > 0 && v.length <= 1024
@@ -80,12 +81,12 @@ export class LocalRunner {
    * must contain GIT_TOKEN and OCR_LLM_TOKEN; extra launch-time values (e.g.
    * checkpoints) are allowed. Its output is never persisted by this module.
    * execFile/spawn follow node:child_process callback/process conventions.
-   * @param {{root:string, image:string, docker?:string, maxRunning?:number,
+   * @param {{root:string, image:string, analysisImage?:string, docker?:string, maxRunning?:number,
    * maxQueued?:number, deadlineSeconds?:number, resolveEnv:(job:Job)=>Promise<Record<string,string>>,
    * requireNfs?:boolean, uid?:number, gid?:number, verifyHead?:boolean, checkJob?:(job:Job)=>Promise<void|{state:string,head:string}>,
    * execFile?:typeof nativeExecFile, spawn?:typeof nativeSpawn}} options
    */
-  constructor({ root, image, docker = 'docker', maxRunning = 1, maxQueued = 20,
+  constructor({ root, image, analysisImage = '', docker = 'docker', maxRunning = 1, maxQueued = 20,
     deadlineSeconds = 3600, resolveEnv, checkJob = async () => {}, verifyHead = false, requireNfs = true, uid = 1000, gid = 1000,
     execFile = nativeExecFile, spawn = nativeSpawn }) {
     if (typeof root !== 'string' || !path.isAbsolute(root) || /[,\x00-\x1f]/.test(root)
@@ -97,7 +98,9 @@ export class LocalRunner {
       || ![uid, gid].every(v => Number.isSafeInteger(v) && v > 0)
       || typeof checkJob !== 'function' || typeof verifyHead !== 'boolean' || typeof resolveEnv !== 'function' || typeof requireNfs !== 'boolean'
       || typeof execFile !== 'function' || typeof spawn !== 'function') throw fault('invalid_config', 'invalid runner configuration');
-    Object.assign(this, { root: path.resolve(root), image, docker, maxRunning, maxQueued,
+    if (analysisImage && (![analysisImage, image].every(value => /^sha256:[a-f0-9]{64}$/.test(value))
+      || !path.isAbsolute(docker) || /[,\r\n]/.test(docker))) throw fault('invalid_collection_config');
+    Object.assign(this, { root: path.resolve(root), image, analysisImage, docker, maxRunning, maxQueued,
       deadlineSeconds, resolveEnv, checkJob, verifyHead, requireNfs, uid, gid, execFile, spawn });
     this.records = new Map(); this.workers = new Map(); this.serial = Promise.resolve();
     this.closing = false; this.ready = false;
@@ -582,6 +585,7 @@ export class LocalRunner {
     if (record.cancelReason && reason !== 'container_ownership_mismatch' && (container || !record.runId)) {
       status = 'failed'; reason = record.cancelReason;
     }
+    if (record.collecting) await cleanupCollection(this._command.bind(this), record.runId);
     Object.assign(record, { status, reason, finishedAt: new Date().toISOString(), cleanupPending: Boolean(container) });
     if (container) record.exitCode = container.state.ExitCode;
     // Persist terminal outcome before deleting Docker's last exit evidence.
@@ -593,6 +597,20 @@ export class LocalRunner {
       record.cleanupPending = false;
       await this._save(record);
     }
+  }
+
+  async _collect(record, container, signal) {
+    const env = Object.fromEntries(container.env.map(entry => {
+      const i = entry.indexOf('=');
+      return [entry.slice(0, i), entry.slice(i + 1)];
+    }));
+    const cache = path.join(this.realRoot, 'cache/git', repositoryCacheKey(record.job, env));
+    if (!this.analysisImage || this.analysisImage !== env.OCR_ANALYSIS_IMAGE || env.OCR_GIT_CACHE_DIR !== cache
+      || !/^[0-9a-f-]{36}$/.test(record.runId)) throw fault('collection_identity');
+    const output = await this._directory('results/' + record.job.name + '/collection', true);
+    await collectForWorker({ command: this._command.bind(this), root: this.realRoot, record, cache, output,
+      image: this.image, analysis: this.analysisImage, docker: this.docker, uid: this.uid, gid: this.gid,
+      signal, deadline: Number(env.OCR_JOB_DEADLINE_AT) });
   }
 
   async _execute(record, signal) {
@@ -664,6 +682,7 @@ export class LocalRunner {
             }
           }
           await this._storage([path.join(this.realRoot, 'workspaces', record.job.name), path.join(this.realRoot, 'tmp', record.job.name)]);
+          if (this.analysisImage) record.collecting = true;
           Object.assign(record, { status: 'running', runId: randomUUID(), containerName: 'ocrjob-' + record.job.name, startedAt: new Date().toISOString() });
           await this._save(record); return true;
         });
@@ -677,6 +696,8 @@ export class LocalRunner {
           OCR_JOB_NAME: record.job.name,
           OCR_JOB_STARTED_AT: String(Date.parse(record.startedAt)),
           OCR_GIT_CACHE_DIR: cache,
+          OCR_COLLECTION_DIR: this.analysisImage ? '/ocr-evidence' : '',
+          OCR_ANALYSIS_IMAGE: this.analysisImage,
           OCR_PUBLICATION_SERIALIZED: this.maxRunning === 1 ? '1' : '0',
           OCR_JOB_DEADLINE_AT: String(Date.parse(record.startedAt) + this.deadlineSeconds * 1000) });
         const args = ['create', '--name', record.containerName, '--log-driver=none', '--network=host', '--read-only',
@@ -686,6 +707,10 @@ export class LocalRunner {
           '--mount', `type=bind,source=${path.join(this.realRoot, 'tmp', record.job.name)},target=/tmp`, '--env-file', '/dev/stdin'];
         args.push('--mount', `type=bind,source=${cache},target=${cache}`);
         for (const [key, value] of Object.entries(publicEnv)) args.push('--env', key + '=' + value);
+        if (this.analysisImage) {
+          const output = await this._directory('results/' + record.job.name + '/collection', true);
+          args.push('--mount', 'type=bind,source=' + output + ',target=/ocr-evidence,readonly');
+        }
         args.push(this.image);
         await this.serial;
         if (record.cancelReason) { await this._finish(record, 'failed', record.cancelReason); return; }
@@ -711,7 +736,12 @@ export class LocalRunner {
             if (record.cancelReason) throw fault('cancelled');
             return { done: this._command(args, { timeoutMs: remaining, signal, output: logger.output }) };
           });
-          await started.done;
+          if (container.env.includes('OCR_COLLECTION_DIR=/ocr-evidence')) {
+            const controller = new AbortController();
+            const collection = this._collect(record, container, controller.signal);
+            try { await Promise.race([started.done, collection]); await started.done; }
+            finally { controller.abort(); await collection; }
+          } else await started.done;
         } catch (e) {
           if (['cancelled', 'timed_out'].includes(e.code)) reason = e.code;
           else record.outputUnknown = true;

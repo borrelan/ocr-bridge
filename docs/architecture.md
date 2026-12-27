@@ -101,6 +101,23 @@ derive host mounts from arbitrary repository alternates. Analyzer sandboxes get
 the exported source, without a cache mount. Cache storage is not analyzer or
 review evidence; measured network/write/latency benefits require separate proof.
 
+Docker managed collection uses the same runner lock, worker deadline and
+run identity. The worker requests the effective base and pinned head via an
+atomic file in its private temporary directory. LocalRunner checks the exact
+checkout alternate before invoking the native collector with fixed arguments.
+The collector receives read-only source and cache mounts and a private output
+directory. It receives no provider or model credentials. Its Docker access is
+host-level authority, so both image IDs are operator-pinned. The nested
+analyzers receive only the native source export in networkless sandboxes.
+
+The worker sees the resulting bundle through a read-only mount. Native OCR
+validates the range and schema. A failed or stale collection prevents model
+dispatch. Recovery uses the original run label and name to find a collector
+and waits for its exit before exposing the bundle. Cancellation stops that
+collector before releasing the job. Checkpoint identity includes the analysis
+image. Queued Docker jobs refresh routing, depth and concurrency with launch
+credentials. Running containers retain their original environment.
+
 Mirrors PR-Agent so both can be compared:
 
 - **Rules from the base ref.** `.opencodereview/rule.json` is read from the

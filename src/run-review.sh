@@ -391,6 +391,29 @@ fi
 FULL_FROM_SHA="$("${COMMAND[@]}" git merge-base --end-of-options "$BASE_SHA" "$REVIEWED_HEAD")"
 EFFECTIVE_BASE="$("${COMMAND[@]}" git merge-base --end-of-options "$FROM_REF" "$REVIEWED_HEAD")"
 EVIDENCE_ARGS=()
+if [ -n "${OCR_COLLECTION_DIR:-}" ]; then
+  # Only the runner writes this read-only mount. The request never names a host path.
+  printf '%s\n%s\n' "$EFFECTIVE_BASE" "$REVIEWED_HEAD" >"$TMPD/collect.new"
+  mv "$TMPD/collect.new" "$TMPD/collect.request"
+  "${COMMAND[@]}" node --input-type=module -e "$(cat <<'COLLECT'
+import fs from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+const root = process.env.OCR_COLLECTION_DIR;
+const file = root + '/evidence.json';
+while (!fs.existsSync(file)) {
+  if (fs.existsSync(root + '/failed')) process.exit(78);
+  await delay(500);
+}
+const stat = fs.lstatSync(file);
+if (!stat.isFile() || stat.size > 8 * 1024 * 1024) process.exit(78);
+const bundle = JSON.parse(fs.readFileSync(file, 'utf8'));
+if (bundle.schema_version !== 2 || bundle.base_sha !== process.argv[1] || bundle.head_sha !== process.argv[2]
+  || !Array.isArray(bundle.checks) || !bundle.checks.length
+  || bundle.checks.some(c => !['completed', 'skipped'].includes(c.status))) process.exit(78);
+COLLECT
+)" "$EFFECTIVE_BASE" "$REVIEWED_HEAD"
+  EVIDENCE_SELECTION="$OCR_COLLECTION_DIR/evidence.json"$'\n'"$EFFECTIVE_BASE"
+else
 EVIDENCE_SELECTION="$(node - "$REPO" "$REVIEWED_HEAD" "$EFFECTIVE_BASE" "$FULL_FROM_SHA" <<'EVIDENCE'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -431,6 +454,7 @@ try {
 }
 EVIDENCE
 )"
+fi
 if [ -n "$EVIDENCE_SELECTION" ]; then
   EVIDENCE_PATH="${EVIDENCE_SELECTION%$'\n'*}"
   EFFECTIVE_BASE="${EVIDENCE_SELECTION##*$'\n'}"

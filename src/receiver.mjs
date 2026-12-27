@@ -303,6 +303,20 @@ export function buildBackground({ title, body } = {}, limit = BACKGROUND_LIMIT) 
   return `${(boundary > 0 ? cut.slice(0, boundary) : cut).trimEnd()}…`;
 }
 
+// Resolve routing with the credential at launch too. A queued job can outlive
+// its worker configuration. Running containers keep their original environment.
+function reviewRuntime(cfg) {
+  return {
+    OCR_LLM_URL: cfg.llmUrl,
+    OCR_LLM_MODEL: cfg.llmModel,
+    OCR_USE_ANTHROPIC: process.env.OCR_USE_ANTHROPIC || 'false',
+    OCR_LLM_PROTOCOL: process.env.OCR_LLM_PROTOCOL || 'openai',
+    OCR_CONCURRENCY: cfg.concurrency,
+    ...(cfg.fallbackModel && { OCR_LLM_FALLBACK_MODEL: cfg.fallbackModel }),
+    ...(process.env.OCR_REVIEW_DEPTH && { OCR_REVIEW_DEPTH: process.env.OCR_REVIEW_DEPTH }),
+  };
+}
+
 export function buildReviewJob({
   repo, pr, base, head, token, provider = 'github',
   manual = false, instruction, prTitle, prBody, checkpoint, cfg = config(), now = Date.now(),
@@ -332,17 +346,12 @@ export function buildReviewJob({
     { name: 'PR_NUMBER', value: String(pr) },
     { name: 'BASE_REF', value: base },
     { name: 'HEAD_SHA', value: head },
-    { name: 'OCR_LLM_URL', value: cfg.llmUrl },
-    { name: 'OCR_LLM_MODEL', value: cfg.llmModel },
-    { name: 'OCR_USE_ANTHROPIC', value: process.env.OCR_USE_ANTHROPIC || 'false' },
-    { name: 'OCR_LLM_PROTOCOL', value: process.env.OCR_LLM_PROTOCOL || 'openai' },
-    { name: 'OCR_CONCURRENCY', value: cfg.concurrency },
+    ...Object.entries(reviewRuntime(cfg)).map(([name, value]) => ({ name, value })),
     { name: 'OCR_MAX_NITS', value: cfg.maxNits },
     { name: 'OCR_INCREMENTAL', value: cfg.incremental },
     { name: 'OCR_LANGUAGE', value: cfg.language },
   ];
   if (cfg.extraBody) env.push({ name: 'OCR_LLM_EXTRA_BODY', value: cfg.extraBody });
-  if (cfg.fallbackModel) env.push({ name: 'OCR_LLM_FALLBACK_MODEL', value: cfg.fallbackModel });
   if (cfg.receiverUrl) env.push({ name: 'OCR_RECEIVER_URL', value: cfg.receiverUrl });
   if (cfg.include) env.push({ name: 'OCR_INCLUDE', value: cfg.include });
   if (provider === 'gitea') {
@@ -356,7 +365,7 @@ export function buildReviewJob({
   // Review tuning knobs: forwarded only when set, so the CLI defaults
   // (effort=medium, 15-minute task budget, unlimited tokens) still apply.
   for (const key of [
-    'OCR_REVIEW_DEPTH', 'OCR_EFFORT', 'OCR_TASK_TIMEOUT', 'OCR_MAX_TOKENS_BUDGET', 'OCR_MAX_TOKENS',
+    'OCR_EFFORT', 'OCR_TASK_TIMEOUT', 'OCR_MAX_TOKENS_BUDGET', 'OCR_MAX_TOKENS',
     'OCR_MAX_TOOLS', 'OCR_EXCLUDE', 'OCR_ROUTE_SEVERITY_BELOW', 'OCR_ROUTE_CATEGORIES',
     'OCR_RESOLVE_OUTDATED', 'OCR_CHECKPOINT', 'OCR_NITS_FIRST_ROUND_ONLY',
     'OCR_SKIP_UNCHANGED_REBASE', 'OCR_SEVERITY_RUBRIC', 'OCR_DEMOTE_UNQUOTED_IMPORTANT',
@@ -785,7 +794,11 @@ async function resolveJobEnv(job) {
   if (cfg.runner === 'docker') {
     const llmToken = fs.readFileSync(cfg.llmTokenPath, 'utf8').trim();
     if (!llmToken) throw new Error('Empty inference credential');
-    env.OCR_LLM_TOKEN = llmToken;
+    Object.assign(env, reviewRuntime(cfg), {
+      OCR_LLM_TOKEN: llmToken,
+      OCR_LLM_FALLBACK_MODEL: cfg.fallbackModel || '',
+      OCR_REVIEW_DEPTH: process.env.OCR_REVIEW_DEPTH || 'deep',
+    });
   }
   if (cfg.checkpoint && !job.env.some((item) => item.name === 'OCR_MANUAL_REVIEW')) {
     const checkpoint = await lastCheckpoint(cfg, provider, token, job.repo, job.pr);
@@ -800,9 +813,11 @@ async function resolveJobEnv(job) {
 
 export async function createRunner(cfg = config()) {
   if (cfg.runner === 'kubernetes') return new KubernetesRunner(cfg, resolveJobEnv);
+  if (process.env.OCR_REVIEW_DEPTH === 'quick' && !process.env.OCR_ANALYSIS_IMAGE)
+    throw new Error('Docker quick reviews require OCR_ANALYSIS_IMAGE');
   const { LocalRunner } = await import('./local-runner.mjs');
   return new LocalRunner({
-    root: cfg.root, image: cfg.jobImage, docker: cfg.docker,
+    root: cfg.root, image: cfg.jobImage, docker: cfg.docker, analysisImage: process.env.OCR_ANALYSIS_IMAGE,
     deadlineSeconds: cfg.deadlineSeconds,
     uid: Number(process.env.OCR_WORKER_UID || 1000), gid: Number(process.env.OCR_WORKER_GID || 1000),
     resolveEnv: resolveJobEnv,

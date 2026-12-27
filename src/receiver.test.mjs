@@ -865,3 +865,41 @@ test('signed deliveries from an unadmitted repository never consume a worker', a
   const result = await fetch(`http://127.0.0.1:${receiver.address().port}/webhook`, { method: 'POST', body: raw, headers: { 'x-github-event': 'pull_request', 'x-hub-signature-256': `sha256=${crypto.createHmac('sha256', 'whsec').update(raw).digest('hex')}` } });
   assert.equal(result.status, 202); assert.equal(jobs, 0);
 });
+
+test('Docker jobs queued before rollout launch under current review policy without rewriting intent', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-policy-'));
+  const server = http.createServer((req, res) => res.end(JSON.stringify({ state: 'open' })));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const settings = {
+    OCR_RUNNER: 'docker', OCR_DATA_ROOT: dir, OCR_SETUP_MODE: 'true', OCR_JOB_IMAGE: 'sha256:' + 'a'.repeat(64),
+    OCR_ANALYSIS_IMAGE: 'sha256:' + 'b'.repeat(64), OCR_DOCKER: '/usr/bin/docker',
+    OCR_LLM_TOKEN_PATH: path.join(dir, 'key'), OCR_LLM_MODEL: 'combo/code-review',
+    OCR_LLM_URL: 'https://route.invalid/v1', OCR_CONCURRENCY: '2', OCR_REVIEW_DEPTH: 'quick',
+    GITEA_API_URL: 'http://127.0.0.1:' + server.address().port, GITEA_TOKEN: 'fixture', GITEA_BOT_LOGIN: 'bot',
+  };
+  const saved = Object.fromEntries(Object.keys(settings).map(key => [key, process.env[key]]));
+  t.after(() => {
+    server.close();
+    fs.rmSync(dir, { recursive: true });
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+  Object.assign(process.env, settings);
+  fs.writeFileSync(settings.OCR_LLM_TOKEN_PATH, 'fixture');
+  delete process.env.OCR_ANALYSIS_IMAGE;
+  await assert.rejects(createRunner(config()), /require OCR_ANALYSIS_IMAGE/);
+  process.env.OCR_ANALYSIS_IMAGE = settings.OCR_ANALYSIS_IMAGE;
+  const runner = await createRunner(config());
+  assert.equal(runner.maxRunning, 1);
+  const job = buildJob({ repo: 'o/r', pr: 1, base: 'main', head: 'a'.repeat(40), provider: 'gitea',
+    manual: true, instruction: 'deep check callers', cfg: { ...config(), llmModel: 'retired', concurrency: '8' } });
+  job.env = job.env.filter(e => e.name !== 'OCR_REVIEW_DEPTH');
+  const before = structuredClone(job);
+  const launch = await runner.resolveEnv(job);
+  assert.deepEqual(job, before);
+  assert.equal(launch.OCR_LLM_MODEL, 'combo/code-review');
+  assert.equal(launch.OCR_REVIEW_DEPTH, 'quick');
+  assert.equal(launch.OCR_CONCURRENCY, '2');
+  assert.equal(launch.OCR_INSTRUCTION, undefined);
+});

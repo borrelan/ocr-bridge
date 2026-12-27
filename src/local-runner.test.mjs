@@ -1093,3 +1093,47 @@ test('unknown cancellation authority rejects without mutations and false never u
   assert.deepEqual(await f.read('ocr-authority-unknown'), cancelled);
   assert.equal(cancelled.cancelReason, 'pr_closed');
 });
+
+test('managed collection accepts only the job checkout, expected cache and exact two revision request', async t => {
+  const { collectionRange } = await import('./source-collection.mjs');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ocr-collect-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo'), cache = path.join(root, 'cache'), request = path.join(root, 'request');
+  const alternate = path.join(repo, '.git/objects/info/alternates'), objects = path.join(cache, 'repo.git/objects');
+  await fs.mkdir(objects, { recursive: true });
+  await fs.mkdir(path.dirname(alternate), { recursive: true });
+  const base = 'b'.repeat(40);
+  await fs.writeFile(request, base + '\n' + HEAD + '\n');
+  await fs.writeFile(alternate, objects + '\n');
+  const read = () => collectionRange(request, repo, cache, HEAD);
+  assert.equal(await read(), base);
+  await fs.writeFile(alternate, objects + '\n/other\n');
+  await assert.rejects(read());
+  await fs.writeFile(alternate, objects + '\n');
+  for (const input of [base + '\n' + base + '\n', '--flag\n' + HEAD + '\n', base + '\n' + HEAD + '\nextra']) {
+    await fs.writeFile(request, input);
+    await assert.rejects(read());
+  }
+  await fs.rename(request, request + '.old');
+  await fs.symlink(request + '.old', request);
+  await assert.rejects(read());
+});
+
+test('interrupted collection stops and removes only the exact owned run, or nothing when absent', async () => {
+  const { cleanupCollection } = await import('./source-collection.mjs');
+  const id = 'a'.repeat(64), run = 'b'.repeat(36), seen = [];
+  const command = async args => {
+    seen.push(args);
+    if (args[0] === 'ps') {
+      assert.ok(args.includes('label=ocr-bridge.collect=' + run));
+      assert.ok(args.includes('name=^/ocr-collect-' + run + '$'));
+      return seen.length === 1 ? id : '';
+    }
+    assert.equal(args.at(-1), id);
+    return 'true';
+  };
+  await cleanupCollection(command, run);
+  await cleanupCollection(command, run);
+  await assert.rejects(cleanupCollection(command, 'invalid'));
+  assert.deepEqual(seen.map(args => args[0]), ['ps', 'inspect', 'stop', 'rm', 'ps']);
+});

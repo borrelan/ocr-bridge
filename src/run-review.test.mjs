@@ -917,3 +917,29 @@ test('unknown or unavailable current PR state fails closed before OCR or publica
     assert.deepEqual(result.reviews, []); assert.deepEqual(result.configs, []); assert.deepEqual(result.posts, []);
   }
 });
+
+test('managed collection binds the fresh checkout to the review and fails closed before inference', async t => {
+  const f = await cacheFixture(t);
+  for (const name of ['valid', 'failed', 'stale']) {
+    const root = path.join(f.root, name + '-output');
+    fs.mkdirSync(root);
+    const args = f.env(name, { OCR_REVIEW_DEPTH: 'quick', OCR_COLLECTION_DIR: root });
+    const review = f.runAsync(args);
+    const request = path.join(args.OCR_TMPDIR, 'collect.request');
+    for (let i = 0; i < 150 && !fs.existsSync(request); i++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(fs.readFileSync(request, 'utf8'), f.base + '\n' + f.head + '\n');
+    const output = path.join(root, 'evidence.json');
+    if (name === 'failed') fs.writeFileSync(path.join(root, 'failed'), 'failed');
+    else fs.writeFileSync(output, JSON.stringify({ schema_version: 2, head_sha: f.head,
+      base_sha: name === 'valid' ? f.base : '0'.repeat(40), checks: [{ status: 'completed' }] }));
+    const result = await review;
+    if (name === 'valid') {
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(result.reviews[0].includes('--evidence ' + output));
+    } else {
+      assert.notEqual(result.status, 0);
+      assert.equal(result.reviews.length, 0);
+    }
+    fs.rmSync(path.join(f.root, 'ocr.log'), { force: true });
+  }
+});

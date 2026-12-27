@@ -22,6 +22,7 @@ async function fixture(t, output = response(['src/a.ts'])) {
       { path: '**', merge_system_rule: true, rule: 'Fallback policy' }] };
   const original = Buffer.from(JSON.stringify(base, null, 2) + '\n');
   await fs.writeFile(rulePath, original, { mode: 0o640 });
+  await fs.chmod(rulePath, 0o640); // Establish the fixture independently of the invoking umask.
   const native = path.join(root, 'fake-native');
   const calls = path.join(root, 'calls.json');
   const config = path.join(root, 'output.json');

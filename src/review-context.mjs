@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 // Exclude credentials, transient paths, scheduling and prior finding context.
 export async function checkpointPolicy(worker, cli, baseRule, env = process.env) {
   const settings = ['OCR_INCLUDE', 'OCR_EXCLUDE', 'OCR_SEVERITY_RUBRIC', 'OCR_INSTRUCTION',
-    'OCR_BACKGROUND', 'OCR_REVIEW_DEPTH', 'OCR_EFFORT', 'OCR_LANGUAGE', 'OCR_ANALYSIS', 'OCR_REPORT_STYLE',
+    'OCR_BACKGROUND', 'OCR_ANALYSIS_IMAGE', 'OCR_REVIEW_DEPTH', 'OCR_EFFORT', 'OCR_LANGUAGE', 'OCR_ANALYSIS', 'OCR_REPORT_STYLE',
     'OCR_LLM_MODEL', 'OCR_LLM_FALLBACK_MODEL', 'OCR_LLM_PROTOCOL', 'OCR_MAX_TOOLS',
     'OCR_MAX_TOKENS', 'OCR_BRIDGE_CLI_VERSION'].map(key => [key, env[key] || (key === 'OCR_REVIEW_DEPTH' ? 'deep' : '')]);
   const hashes = [];
