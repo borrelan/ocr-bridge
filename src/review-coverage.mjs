@@ -50,7 +50,7 @@ export const reportStatus = (data) => {
 };
 
 // Only a complete child of this exact partial can replace the publication input.
-export function quickRecovery(parent, base, head, child, restart = false) {
+export function reviewRecovery(parent, base, head, child, restart = false) {
   const bound = d => d?.manifest?.input?.resolved_base === base
     && d.manifest.input.resolved_head === head && d.session_id === d.manifest.run_id
     && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(d.session_id);

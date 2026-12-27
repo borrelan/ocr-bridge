@@ -42,7 +42,7 @@ OpenAI-compatible LLM endpoint (vLLM, LiteLLM, MLflow AI Gateway, Ollama Cloud,
   PR title and description as `--background` context, fallback model,
   incremental comments, sticky summary.
 - **Incremental across pushes**: a fully covered review records a checkpoint,
-  and the next automatic quick review targets changes and related PR files. Outdated bot threads
+  and compatible commands and automatic quick reviews target changes and related PR files. Outdated bot threads
   can be resolved automatically (GitHub).
 - **Reviews converge**: nits inline on the first review only, no re-review
   of an unchanged rebase, and a severity rubric for Important findings
@@ -66,6 +66,12 @@ host-privileged software. Review workers and source analyzers have no socket.
 Collection failure stops the review before inference. Quick review separates
 unresolved questions and skips the second sweep
 and walkthrough. Its independent verifier can request targeted reads.
+
+All command names (`/review`, `/ocr`, `/open-code-review` and `@open-code-review`)
+share the same rules. A compatible repeat at the same head skips inference.
+Use `/review --full` or `/review deep --full` to force a fresh comparison.
+The flag goes before any guidance and does not change the saved policy.
+A fresh comparison still uses Git caching and configured source analyzers.
 
 A trusted reviewer can request `/review deep` followed by optional guidance
 on the PR. The first deep review covers the full PR. Later requests with matching guidance reuse the deep checkpoint,
@@ -254,9 +260,10 @@ so a PR that takes five pushes pays for five full reviews.
    completion evidence.
 2. On the next `pull_request` event the receiver reads that marker and passes
    `CHECKPOINT_SHA`, `CHECKPOINT_BASE_SHA` and `CHECKPOINT_POLICY_SHA` to the Job. A manual `/review`
-   without the deep command requests a fresh review. Explicit `/review deep`
+   uses the configured depth by default. Explicit `/review deep`
    uses its own `ocr-deep-checkpoint` marker. An intervening quick review
-   preserves it. Repeating a compatible deep request at the same head skips inference.
+   preserves it. Guidance is compared exactly after trimming the command.
+   Changed guidance requires a new assessment.
 3. A versioned compatibility contract binds the trusted base rule, analyzer image,
    model, effort, language, scope, PR background and other review settings.
    Compatible rebuilds preserve it. Bump the contract in `checkpointPolicy`
@@ -264,7 +271,7 @@ so a PR that takes five pushes pays for five full reviews.
    predecessors can migrate byte-based checkpoints with matching inputs.
 4. The base must match, the requested head must be current and the checkpoint
    must be a strict ancestor. Otherwise the worker reviews the full PR.
-5. Automatic quick updates and explicit deep updates compare the push and current PR diffs. Independent
+5. Automatic quick updates and manual requests compare the push and current PR diffs. Independent
    additions can use the push range. To revisit existing hunks or likely callers
    and dependencies, the worker keeps the full comparison and its analyzer
    evidence and excludes unrelated paths from model selection. Declaration,

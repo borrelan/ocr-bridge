@@ -417,6 +417,25 @@ test('command parsing and instructions', () => {
   assert.equal(parseCommand('@open-code-review look', ['/review']).instruction, 'look');
 });
 
+test('review aliases distinguish full comparison from guidance without passing flags into rules', () => {
+  for (const alias of ['/review','/ocr','/open-code-review','@open-code-review']) {
+    const args = { repo:'o/r', pr:1, head:'a'.repeat(40), base:'main', manual:true, now:17, cfg:{...config(), runner:'docker'} };
+    for (const [command, guidance] of [['--full',''], ['deep --full check callers','deep check callers'], ['--full deep','deep']]) {
+      const parsed = parseCommand(alias + ' ' + command);
+      assert.equal(parsed.forceFull, true);
+      assert.equal(parsed.instruction, guidance);
+      const forced = buildJob({ ...args, ...parsed });
+      assert.ok(forced.env.some(e => e.name === 'OCR_FORCE_FULL' && e.value === 'true'));
+      assert.notEqual(forced.name, buildJob({ ...args, instruction: guidance }).name);
+    }
+    for (const guidance of ['--fuller','check --full flag','deep check --full']) {
+      const request = parseCommand(alias + ' ' + guidance);
+      assert.equal(request.instruction, guidance);
+      assert.ok(!request.forceFull);
+    }
+  }
+});
+
 test('slug', () => {
   assert.equal(slug('acme/foo_bar'), 'acme-foo-bar');
   assert.equal(slug('A/B'), 'a-b');

@@ -15,7 +15,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { KubernetesRunner, buildKubernetesJob, kubernetesJobName } from './kubernetes-runner.mjs';
-import { ownedGithubComment, parseCheckpoint } from './comment-identity.mjs';
+import { reviewDepth, ownedGithubComment, parseCheckpoint } from './comment-identity.mjs';
 import { discoverHistory } from './github-review-lifecycle.mjs';
 import { resolveOutdated } from './review-threads.mjs';
 import { providerPullRequestState } from './review-api.mjs';
@@ -160,17 +160,15 @@ export function verifyGiteaSignature(secret, body, header) {
 
 export function parseCommand(body, commands = DEFAULT_COMMANDS) {
   const text = String(body || '').trim();
-  const command = commands.find(
-    (c) => text === c || text.startsWith(`${c} `) || text.startsWith(`${c}\n`),
+  const command = [...commands, '@open-code-review'].find(
+    c => text === c || (text.startsWith(c) && /\s/.test(text[c.length])),
   );
-  if (command) return { command, instruction: text.slice(command.length).trim() };
-  if (text.startsWith('@open-code-review')) {
-    return {
-      command: '@open-code-review',
-      instruction: text.replace(/^@open-code-review\s*/, '').trim(),
-    };
-  }
-  return null;
+  if (!command) return null;
+  const instruction = text.slice(command.length).trim();
+  const full = /^(deep\s+)?--full(?:\s+|$)/.exec(instruction);
+  if (!full) return { command, instruction };
+  const guidance = instruction.slice(full[0].length);
+  return { command, forceFull: true, instruction: full[1] ? ('deep ' + guidance).trim() : guidance };
 }
 
 export function slug(value) {
@@ -324,14 +322,14 @@ function reviewRuntime(cfg) {
 
 export function buildReviewJob({
   repo, pr, base, head, token, provider = 'github',
-  manual = false, instruction, prTitle, prBody, checkpoint, cfg = config(), now = Date.now(),
+  manual = false, forceFull = false, instruction, prTitle, prBody, checkpoint, cfg = config(), now = Date.now(),
 }) {
   if (!validRepository(repo)
     || !Number.isSafeInteger(pr) || pr < 1 || !/^[a-f0-9]{40}$/i.test(String(head))
     || typeof base !== 'string' || !base || base.length > 255 || /[\x00-\x20\x7f]/.test(base)) {
     throw new Error('Invalid review repository, pull request, commit or base ref');
   }
-  const identity = cfg.runner === 'docker' ? JSON.stringify([provider, repo.toLowerCase(), pr, base, head.toLowerCase(), manual ? instruction || '' : null])
+  const identity = cfg.runner === 'docker' ? JSON.stringify([provider, repo.toLowerCase(), pr, base, head.toLowerCase(), manual ? instruction || '' : null, ...(forceFull ? ['full'] : [])])
     : `${repo}#${pr}:${base}:${head}`;
   const digest = crypto.createHash('sha256').update(identity).digest('hex').slice(0, 24);
   const stem = `ocr-${slug(repo).slice(0, 20)}-${pr}-${digest}`;
@@ -383,7 +381,7 @@ export function buildReviewJob({
   // Cross-push checkpoint: review <checkpoint>..<head> instead of the whole
   // merge-base range. The job re-verifies ancestry and base stability and falls
   // back to the full range when either changed.
-  if (checkpoint?.head && checkpoint?.base) {
+  if (!forceFull && checkpoint?.head && checkpoint?.base) {
     env.push({ name: 'CHECKPOINT_SHA', value: checkpoint.head });
     env.push({ name: 'CHECKPOINT_BASE_SHA', value: checkpoint.base });
     if (checkpoint.policy) env.push({ name: 'CHECKPOINT_POLICY_SHA', value: checkpoint.policy });
@@ -391,6 +389,7 @@ export function buildReviewJob({
   if (cfg.appId) env.push({ name: 'OCR_GITHUB_APP_ID', value: String(cfg.appId) });
   if (cfg.botLogin) env.push({ name: 'OCR_BOT_LOGIN', value: cfg.botLogin });
   if (manual) env.push({ name: 'OCR_MANUAL_REVIEW', value: 'true' });
+  if (forceFull) env.push({ name: 'OCR_FORCE_FULL', value: 'true' });
   if (instruction) env.push({ name: 'OCR_INSTRUCTION', value: instruction });
   const background = buildBackground({ title: prTitle, body: prBody });
   if (background) env.push({ name: 'OCR_BACKGROUND', value: background });
@@ -615,7 +614,7 @@ async function handle(provider, event, payload, runner) {
         });
       } catch (error) { log('review acknowledgment failed', error.code || error.name || 'error'); }
     };
-    if (await runner.inFlight(repo, number, pr.head.sha, { provider, manual: true, instruction: parsed.instruction || '' })) {
+    if (await runner.inFlight(repo, number, pr.head.sha, { provider, manual: true, forceFull: parsed.forceFull, instruction: parsed.instruction || '' })) {
       metrics.ignored += 1;
       log('review already running for', repo, `#${number}`, pr.head.sha.slice(0, 7));
       await acknowledge();
@@ -628,6 +627,7 @@ async function handle(provider, event, payload, runner) {
       base: pr.base.ref,
       head: pr.head.sha,
       manual: true,
+      forceFull: parsed.forceFull,
       instruction: parsed.instruction || undefined,
       prTitle: pr.title,
       prBody: pr.body,
@@ -789,13 +789,6 @@ export function createServer({ runner, setupMode = false } = {}) {
   });
 }
 
-function checkpointDepth(job) {
-  const manual = job.env.some(item => item.name === 'OCR_MANUAL_REVIEW' && item.value === 'true');
-  const deep = manual && /^deep(\s|$)/.test(job.env.find(item => item.name === 'OCR_INSTRUCTION')?.value || '');
-  if (manual) return deep ? 'deep' : null;
-  return process.env.OCR_REVIEW_DEPTH || 'deep';
-}
-
 async function resolveJobEnv(job) {
   const cfg = config();
   const provider = job.env.find((item) => item.name === 'GIT_PROVIDER')?.value;
@@ -823,8 +816,8 @@ async function resolveJobEnv(job) {
       OCR_RESOLVE_OUTDATED: process.env.OCR_RESOLVE_OUTDATED === 'true' ? 'off' : process.env.OCR_RESOLVE_OUTDATED || 'off',
     });
   }
-  const depth = checkpointDepth(job);
-  if (cfg.checkpoint && depth) {
+  const depth = reviewDepth(job, process.env.OCR_REVIEW_DEPTH);
+  if (cfg.checkpoint && !job.env.some(e => e.name === 'OCR_FORCE_FULL' && e.value === 'true')) {
     const checkpoint = await lastCheckpoint(cfg, provider, token, job.repo, job.pr, depth);
     if (checkpoint) {
       env.CHECKPOINT_SHA = checkpoint.head;
@@ -845,7 +838,7 @@ export async function syncPublishedThreads(job, startedAt, cfg = config()) {
   const { ledger, sticky } = await discoverHistory(cfg.gh, read, repo, pr,
     { OCR_GITHUB_APP_ID: String(cfg.appId), OCR_BOT_LOGIN: cfg.botLogin });
   if (ledger?.phase !== 'published' || ledger.run.head !== head || ledger.run.startedAt !== startedAt) return;
-  const depth = checkpointDepth(job) || process.env.OCR_REVIEW_DEPTH || 'deep';
+  const depth = reviewDepth(job, process.env.OCR_REVIEW_DEPTH);
   const marker = parseCheckpoint(sticky.body, depth);
   if (!marker?.policy || marker.head !== head || marker.base !== ledger.run.base) return;
   const resolvedCommentIds = new Set(), reopenedCommentIds = new Set();

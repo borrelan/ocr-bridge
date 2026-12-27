@@ -55,7 +55,7 @@ test('failed and waived partitions also require fingerprints and never qualify c
 });
 
 test('restart requires a settled partial, a matching range and exact child partition', async () => {
-  const {quickRecovery} = await import('./review-coverage.mjs');
+  const {reviewRecovery} = await import('./review-coverage.mjs');
   const base='a'.repeat(40), head='b'.repeat(40);
   const parent=result(), child=result();
   for (const [n,d] of [parent, child].entries()) {
@@ -67,8 +67,8 @@ test('restart requires a settled partial, a matching range and exact child parti
   const c=parent.manifest.coverage;
   c.failed=c.completed; c.completed=[];
   child.manifest.parent_run_id=parent.session_id;
-  assert.equal(quickRecovery(parent,base,head),'');
-  const restart = (p=parent,d) => quickRecovery(p,base,head,d,true);
+  assert.equal(reviewRecovery(parent,base,head),'');
+  const restart = (p=parent,d) => reviewRecovery(p,base,head,d,true);
   assert.equal(restart(),parent.session_id);
   assert.equal(restart(parent,child),child.session_id);
   for(const change of [m=>m.input.resolved_base=head,m=>m.input.resolved_head=base,
@@ -78,7 +78,7 @@ test('restart requires a settled partial, a matching range and exact child parti
   parent.status=parent.manifest.terminal_state='failed';
   parent.manifest.run_failure={classification:'cancelled'};
   assert.equal(restart(),parent.session_id);
-  assert.equal(quickRecovery(parent,base,head),'');
+  assert.equal(reviewRecovery(parent,base,head),'');
   for (const classification of ['internal','budget','timeout',undefined]) {
     parent.manifest.run_failure.classification=classification;
     assert.equal(restart(),'');

@@ -1,5 +1,6 @@
 // Durable, single-owner Docker scheduler. root must already exist on NFS.
 // The receiver owns job construction, credentials, posting policy and image.
+import { reviewDepth } from './comment-identity.mjs';
 import { collectForWorker, cleanupCollection } from './source-collection.mjs';
 import fs from 'node:fs/promises';
 import { constants as fsFlags } from 'node:fs';
@@ -61,7 +62,8 @@ const samePR = (a, b) => jobProvider(a) === jobProvider(b) && a.repo.toLowerCase
 const sameHead = (a, b) => samePR(a, b) && a.head.toLowerCase() === b.head.toLowerCase();
 const manualJob = job => job.env.some(item => item.name === 'OCR_MANUAL_REVIEW' && item.value === 'true');
 const instruction = job => job.env.find(item => item.name === 'OCR_INSTRUCTION')?.value || '';
-const sameRequest = (a, b) => sameHead(a, b) && instruction(a) === instruction(b);
+const forceFull = job => job.env.some(e => e.name === 'OCR_FORCE_FULL' && e.value === 'true');
+const sameRequest = (a, b) => sameHead(a, b) && instruction(a) === instruction(b) && forceFull(a) === forceFull(b);
 
 function repositoryCacheKey(job, dynamic) {
   const env = { ...Object.fromEntries(job.env.map(item => [item.name, item.value])), ...dynamic };
@@ -339,6 +341,7 @@ export class LocalRunner {
     return this._exclusive(async () => {
       this._available(); await this._storage();
       const env = request ? [{ name: 'GIT_PROVIDER', value: request.provider },
+        ...(request.forceFull ? [{ name: 'OCR_FORCE_FULL', value: 'true' }] : []),
         ...(request.manual ? [{ name: 'OCR_MANUAL_REVIEW', value: 'true' }] : []), { name: 'OCR_INSTRUCTION', value: request.instruction || '' }] : [];
       const identity = validateJob({ name: 'query', repo, pr, head, env });
       return [...this.records.values()].some(r => ACTIVE.has(r.status) && !r.cancelReason && (request ? sameRequest(r.job, identity) : sameHead(r.job, identity)));
@@ -636,12 +639,12 @@ export class LocalRunner {
   }
 
   async _questionFile(job, cacheKey) {
-    if (!manualJob(job) || !/^deep(\s|$)/.test(instruction(job))) return;
+    if (reviewDepth(job, 'quick') !== 'deep') return;
     const branch = j => j.env.find(e => e.name === 'BASE_REF')?.value;
     const prior = [...this.records.values()].filter(r => r.status === 'succeeded' && !r.cleanupPending
       && sameHead(r.job, job) && branch(r.job) === branch(job)
       && (r.cacheKey ?? repositoryCacheKey(r.job, {})) === cacheKey
-      && !(manualJob(r.job) && /^deep(\s|$)/.test(instruction(r.job))))
+      && (r.reviewDepth ?? reviewDepth(r.job, 'quick')) === 'quick')
       .sort((a,b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt))[0];
     if (!prior) return;
     const file = path.join(this.realRoot, 'tmp', prior.job.name, 'review-questions.json');
@@ -659,7 +662,8 @@ export class LocalRunner {
       || parent.deadlineAt <= Date.now() + 60000 || parent.reason !== 'checkpointed' || parent.status !== 'failed' || parent.cleanupPending
       || parent.cancelReason || parent.exitCode !== 75 || record.job.name !== 'ocr-resume-' + parent.runId
       || !sameRequest(parent.job, record.job) || JSON.stringify(parent.job.env) !== JSON.stringify(record.job.env)
-      || !this.verifyHead || !this.analysisImage || env.OCR_REVIEW_DEPTH !== 'quick'
+      || !this.verifyHead || !this.analysisImage || !['quick','deep'].includes(env.OCR_REVIEW_DEPTH)
+      || (parent.reviewDepth ?? 'quick') !== reviewDepth(record.job, env.OCR_REVIEW_DEPTH)
       || ['OCR_MAX_TOKENS_BUDGET','OCR_TASK_TIMEOUT'].some(k => (env[k] ?? parent.job.env.find(e => e.name === k)?.value ?? '0') !== '0')
       || parent.analysisImage !== this.analysisImage || parent.cacheKey !== cacheKey
       || !['result','retry'].includes(parent.checkpoint)) throw fault('invalid_resume_parent');
@@ -747,6 +751,7 @@ export class LocalRunner {
             record.collecting = true;
             record.analysisImage = this.analysisImage;
             record.image = this.image;
+            record.reviewDepth = reviewDepth(record.job, dynamic.OCR_REVIEW_DEPTH);
           }
           Object.assign(record, { status: 'running', runId: randomUUID(), containerName: 'ocrjob-' + record.job.name, startedAt: new Date().toISOString() });
           record.deadlineAt = Math.min(record.deadlineAt ?? Infinity, Date.parse(record.startedAt) + this.deadlineSeconds * 1000);

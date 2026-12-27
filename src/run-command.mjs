@@ -31,7 +31,7 @@ if (!args.length || (deadline !== undefined && (!Number.isSafeInteger(deadline) 
     child.kill(interrupt ? 'SIGINT' : 'SIGTERM');
     hardTimer = setTimeout(killGroup, 15000);
   };
-  // Only the native quick-review process owns this marker. A service stop
+  // Only the native review process owns this marker. A service stop
   // asks it to flush the manifest before Docker's attachment is cancelled.
   let poll, checkpoint = false;
   const tmp = process.env.OCR_TMPDIR;

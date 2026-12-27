@@ -23,3 +23,10 @@ export function parseCheckpoint(body, depth = 'quick') {
   const [, head, base, policy] = match;
   return policy ? { head, base, policy } : { head, base };
 }
+
+// Use the same effective depth for admission, restart and publication.
+export function reviewDepth(job, fallback = 'deep') {
+  const manual = job.env.some(e => e.name === 'OCR_MANUAL_REVIEW' && e.value === 'true');
+  const instruction = job.env.find(e => e.name === 'OCR_INSTRUCTION')?.value || '';
+  return manual && /^deep(\s|$)/.test(instruction) ? 'deep' : fallback;
+}

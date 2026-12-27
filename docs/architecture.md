@@ -41,7 +41,7 @@ settles owned workers and releases the lock by closing stdin. Queued jobs
 remain durable for restart. The 90-second stop timeout still applies to
 the service control group. Docker containers are outside that group.
 
-During an orderly receiver stop, an active managed quick review with unlimited
+During an orderly receiver stop, an active managed quick or deep review with unlimited
 task and token budgets has up to 22 seconds to flush its native journal. Only a
 validated checkpoint exit (75) permits a successor. Startup derives one durable
 job name from the original run ID, rechecks the open PR and exact head and
@@ -53,7 +53,9 @@ Only complete coverage of the original partition can reach publication.
 An abrupt kill may leave no manifest. An incompatible checkpoint, missing
 journal or changed analyzer image fails closed. A receiver crash with a live
 worker still reattaches to that same container. Close and supersession never
-request a checkpoint. Deep reviews and preparation have no native handoff.
+request a checkpoint. Preparation has no native handoff.
+A successor must match the effective review depth stored at launch. Legacy
+checkpoints come from quick mode only.
 
 Both worker modes check the same provider state again before any OCR command or
 checkout. This covers Kubernetes Pending Jobs that start after a close delivery
@@ -158,9 +160,11 @@ Mirrors PR-Agent so both can be compared:
 - **Checkpoints.** A fully covered run records
   `<!-- ocr-checkpoint: <head> base=<sha> policy=<digest> -->` in the summary; the next push
   requires compatible policy, identical base and strict ancestry. Automatic quick
-  and explicit deep reviews use the push delta or scope the full PR diff to changed and related
+  and manual reviews use the push delta or scope the full PR diff to changed and related
   files. Only fully assessed paths can resolve prior findings. The sticky stores independent quick
-  and deep markers. A deep request requires matching guidance and depth. An applicable full-only
+  and deep markers. Reuse requires matching guidance and depth.
+  A leading `--full` (also after `deep`) is a separate request identity.
+  It bypasses range reuse without becoming a model instruction. An applicable full-only
   evidence bundle requires the full range. An incomplete review keeps the
   previous owned checkpoint without advancing it.
 - **Docker supersession.** Verify the current provider head before admission

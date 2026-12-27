@@ -825,6 +825,7 @@ test('verified supersession rejects out-of-order and unavailable authority befor
   assert.equal((await runner.enqueue(job('ocr-same-new', { head }))).created, false);
   assert.equal(await runner.inFlight('owner/repo', 7, head, { provider: 'github', manual: true, instruction: '' }), true);
   assert.equal(await runner.inFlight('owner/repo', 7, head, { provider: 'github', manual: true, instruction: 'security' }), false);
+  assert.equal(await runner.inFlight('owner/repo', 7, head, { provider: 'github', manual: true, instruction: '', forceFull: true }), false);
 });
 
 test('verified running supersession uses owned cleanup and preserves provider PR and manual identities', { timeout: 10000 }, async t => {
@@ -1166,12 +1167,12 @@ test('collector scratch is private, local to its run and retained until the prod
   assert.ok((await fs.stat(second)).isDirectory());
 });
 
-test('quick checkpoint survives an image change once with only pinned read-only inputs', async t => {
+for (const depth of ['quick','deep']) test(depth + ' checkpoint survives an image change once with only pinned read-only inputs', async t => {
   const f = await fixture(t);
   const digest = c => 'sha256:' + c.repeat(64);
   const cfg = { image: digest('a'), analysisImage: digest('b'), verifyHead: true,
     checkJob: async () => ({state:'open',head:HEAD}),
-    resolveEnv: async () => ({...credentials, OCR_REVIEW_DEPTH:'quick', FAKE_EXIT:'75', FAKE_HOLD_MS:'700'}) };
+    resolveEnv: async () => ({...credentials, OCR_REVIEW_DEPTH:depth, FAKE_EXIT:'75', FAKE_HOLD_MS:'700'}) };
   const old = f.make(cfg);
   await old.init();
   const name = 'ocr-upgrade';
@@ -1189,7 +1190,7 @@ test('quick checkpoint survives an image change once with only pinned read-only 
   await old.close();
   assert.equal((await f.read(name)).reason,'checkpointed');
   assert.equal(await fs.readFile(path.join(tmp,'review.stop'),'utf8'),'result');
-  const updated = { ...cfg, image:digest('c'), resolveEnv: async () => ({ ...credentials, OCR_REVIEW_DEPTH:'quick' }) };
+  const updated = { ...cfg, image:digest('c'), resolveEnv: async () => ({ ...credentials, OCR_REVIEW_DEPTH:depth }) };
   const next = f.make(updated); await next.init();
   const child = 'ocr-resume-' + (await f.read(name)).runId;
   const done = await settled(f,child);
@@ -1199,13 +1200,15 @@ test('quick checkpoint survives an image change once with only pinned read-only 
   const parent = await f.read(name);
   for (const mismatch of [{resumeOf:'unknown'}, {deadlineAt:done.deadlineAt+1},
     {job:{...done.job,head:'b'.repeat(40)}}]) {
-    await assert.rejects(next._resumeInputs({...done,...mismatch},{OCR_REVIEW_DEPTH:'quick'},parent.cacheKey),
+    await assert.rejects(next._resumeInputs({...done,...mismatch},{OCR_REVIEW_DEPTH:depth},parent.cacheKey),
       {code:'invalid_resume_parent'});
   }
+  await assert.rejects(next._resumeInputs(done,{OCR_REVIEW_DEPTH:depth === 'deep' ? 'quick' : 'deep'},parent.cacheKey),
+    {code:'invalid_resume_parent'});
   const priorJournal=path.join(dir,id+'.jsonl');
   await fs.rename(priorJournal,priorJournal+'.saved');
   await fs.symlink(priorJournal+'.saved',priorJournal);
-  await assert.rejects(next._resumeInputs(done,{OCR_REVIEW_DEPTH:'quick'},parent.cacheKey),{code:'invalid_resume_file'});
+  await assert.rejects(next._resumeInputs(done,{OCR_REVIEW_DEPTH:depth},parent.cacheKey),{code:'invalid_resume_file'});
   await next.close();
   const restart = f.make(updated); await restart.init(); await restart.close();
   const creates = (await f.events()).filter(e=>e.type==='create');

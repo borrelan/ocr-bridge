@@ -308,20 +308,17 @@ POLICY
 read -r OCR_CHECKPOINT_POLICY_SHA compatible <<<"$policy_result"
 export OCR_CHECKPOINT_POLICY_SHA
 
-# A repeated deep request with the same guidance, base and head has no new work.
-deep_request=false
-if [[ ${OCR_MANUAL_REVIEW:-} == true && ${OCR_INSTRUCTION:-} =~ ^deep([[:space:]]|$) ]]; then
-  deep_request=true
-  if ! is_off "${OCR_CHECKPOINT:-true}" && [[ $compatible == true &&
-        ${CHECKPOINT_SHA:-} == "$REVIEWED_HEAD" && ${CHECKPOINT_BASE_SHA:-} == "$BASE_SHA" ]]; then
-    log "deep review already complete for $REVIEWED_HEAD"
+# Explicit full affects this comparison only. Compatible guidance and depth
+# are part of the policy, so repeat commands need no model call.
+if [[ ${OCR_FORCE_FULL:-} == true || $compatible != true ||
+      ! ${CHECKPOINT_SHA:-} =~ ^[0-9a-f]{40}$ || ! ${CHECKPOINT_BASE_SHA:-} =~ ^[0-9a-f]{40}$ ]] ||
+    is_off "${OCR_CHECKPOINT:-true}"; then
+  unset CHECKPOINT_SHA CHECKPOINT_BASE_SHA CHECKPOINT_POLICY_SHA
+elif [[ $CHECKPOINT_SHA == "$REVIEWED_HEAD" ]]; then
+  if [[ ${OCR_MANUAL_REVIEW:-} == true && $CHECKPOINT_BASE_SHA == "$BASE_SHA" && -z ${OCR_RESUME_SESSION:-} ]]; then
+    log "$OCR_REVIEW_DEPTH review already complete for $REVIEWED_HEAD"
     exit 0
   fi
-fi
-# Other manual requests always ask for a fresh comparison.
-if [[ ! ${CHECKPOINT_SHA:-} =~ ^[0-9a-f]{40}$ || ! ${CHECKPOINT_BASE_SHA:-} =~ ^[0-9a-f]{40}$ ||
-      ${CHECKPOINT_SHA:-} == "$REVIEWED_HEAD" || $compatible != true ||
-      ( ${OCR_MANUAL_REVIEW:-} == true && $deep_request != true ) ]] || is_off "${OCR_CHECKPOINT:-true}"; then
   unset CHECKPOINT_SHA CHECKPOINT_BASE_SHA CHECKPOINT_POLICY_SHA
 fi
 
@@ -398,7 +395,7 @@ if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
   fi
   if git cat-file -e "${CHECKPOINT_SHA}^{commit}" 2>/dev/null \
     && git merge-base --is-ancestor "${CHECKPOINT_SHA}" "$REVIEWED_HEAD"; then
-    if [ "$OCR_REVIEW_DEPTH" = quick ] || [ "$deep_request" = true ]; then
+    if [ "$OCR_REVIEW_DEPTH" = quick ] || [ "${OCR_MANUAL_REVIEW:-}" = true ]; then
       scope="$(node --input-type=module - "$WORKER_DIR/review-context.mjs" "$FULL_FROM_SHA" "$CHECKPOINT_SHA" "$REVIEWED_HEAD" "$TMPD" <<'SCOPE'
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -639,7 +636,7 @@ do_review() {
   local result=$1 logname=$2
   shift 2
   local stem=''
-  if [ "$OCR_REVIEW_DEPTH" = quick ] && [ -n "${OCR_COLLECTION_DIR:-}" ] &&
+  if [ -n "${OCR_COLLECTION_DIR:-}" ] &&
       [ "${OCR_MAX_TOKENS_BUDGET:-0}" = 0 ] && [ "${OCR_TASK_TIMEOUT:-0}" = 0 ]; then
     stem=$result
     printf '%s' "$stem" >"$TMPD/review.active" || return 1
@@ -662,9 +659,9 @@ recovery_id() {
   node --input-type=module - "$WORKER_DIR/review-coverage.mjs" "$OCR_FROM_SHA" "$HEAD_SHA" "$@" <<'JS'
 import fs from 'node:fs';
 const [, , modulePath, base, head, mode, parent, child] = process.argv;
-const { quickRecovery } = await import(modulePath);
+const { reviewRecovery } = await import(modulePath);
 const read = path => JSON.parse(fs.readFileSync(path, 'utf8'));
-const id = quickRecovery(read(parent), base, head, child ? read(child) : undefined, mode === 'restart');
+const id = reviewRecovery(read(parent), base, head, child ? read(child) : undefined, mode === 'restart');
 if (!id) process.exit(1);
 console.log(id);
 JS
@@ -686,7 +683,7 @@ trap - ERR
 set +e
 if [ -n "${OCR_RESUME_SESSION:-}" ]; then
   parent=/ocr-resume/result.json
-  if [ "$OCR_REVIEW_DEPTH" != quick ] || [ -z "${OCR_COLLECTION_DIR:-}" ] ||
+  if [ -z "${OCR_COLLECTION_DIR:-}" ] ||
       ! previous=$(recovery_id restart "$parent") || [ "$previous" != "$OCR_RESUME_SESSION" ] ||
       ! mkdir -p "$OCR_HOME/sessions/workspace-repo" ||
       ! ln -s /ocr-resume/session.jsonl "$OCR_HOME/sessions/workspace-repo/$previous.jsonl" ||

@@ -300,7 +300,7 @@ test('missing and changed checkpoint policy require the full comparison', async 
   f.publish({ 'refs/pull/7/head': head });
   for (const [name, overrides] of [
     ['legacy', { CHECKPOINT_POLICY_SHA: '' }], ['changed', { CHECKPOINT_POLICY_SHA: 'a'.repeat(64) }],
-    ['effort', { OCR_EFFORT: 'high' }], ['manual', { OCR_MANUAL_REVIEW: 'true' }],
+    ['effort', { OCR_EFFORT: 'high' }], ['forced', { OCR_MANUAL_REVIEW: 'true', OCR_FORCE_FULL: 'true' }],
     ['short', { CHECKPOINT_SHA: f.head.slice(0, 7) }],
   ]) {
     reset(f.root);
@@ -1069,4 +1069,57 @@ test('manual deep reuses only its compatible deep checkpoint and retains analysi
   assert.equal(run('deep-duplicate',{CHECKPOINT_SHA:head}).reviews.length,0);
   assert.equal(run('new-guidance',{OCR_INSTRUCTION:'deep check callers'}).reviews.length,1);
   assert.equal(run('wrong-policy',{CHECKPOINT_SHA:head,CHECKPOINT_POLICY_SHA:'c'.repeat(64)}).reviews.length,1);
+});
+
+test('manual quick updates reuse exact guidance, skip duplicates and honor explicit full', async t => {
+  const f = await cacheFixture(t);
+  const head = commit(f.work,'src/b.rs','fn separate() {}\n','new path');
+  f.publish({ 'refs/pull/7/head': head });
+  for (const [name, instruction] of [['plain',''],['guided','check callers']]) {
+    const env = { HEAD_SHA:head, CHECKPOINT_SHA:f.head, CHECKPOINT_BASE_SHA:f.base,
+      OCR_REVIEW_DEPTH:'quick', OCR_MANUAL_REVIEW:'true', OCR_INSTRUCTION:instruction };
+    const policy = checkpointPolicy('',{ ...env, OCR_LLM_MODEL:'m', OCR_REPORT_STYLE:'native' }).policy;
+    const run = (suffix, extra={}) => {
+      reset(f.root);
+      const r = f.run(f.env(name+suffix, { ...env, CHECKPOINT_POLICY_SHA:policy, ...extra }));
+      assert.equal(r.status,0,r.stderr);
+      return r.reviews;
+    };
+    assert.match(run('delta')[0],new RegExp('--from '+f.head+' '));
+    assert.deepEqual(run('same',{CHECKPOINT_SHA:head}),[]);
+    assert.match(run('full',{OCR_FORCE_FULL:'true', CHECKPOINT_SHA:head})[0],new RegExp('--from '+f.base+' '));
+    assert.match(run('changed',{OCR_INSTRUCTION:'different'})[0],new RegExp('--from '+f.base+' '));
+  }
+});
+
+test('managed manual deep hands off a settled partial without posting', async t => {
+  const f = await cacheFixture(t);
+  const output = path.join(f.root, 'collection');
+  fs.mkdirSync(output);
+  write(output,'evidence.json', JSON.stringify({ schema_version:2, base_sha:f.base, head_sha:f.head, checks:[{status:'completed'}] }));
+  const id = '11111111-1111-4111-8111-111111111111';
+  const [a,b] = ['a','b'].map(key => ({ item_id:key.repeat(64), fingerprint:key.repeat(64), path:key+'.rs' }));
+  const partial = { status:'partial', session_id:id, manifest:{ run_id:id, operation:'review', terminal_state:'partial',
+    schema_version:'ocr.run-manifest/v1', input:{resolved_base:f.base,resolved_head:f.head},
+    coverage:{selected:[a,b],completed:[a],failed:[b],waived:[],excluded:[],reused:[]} } };
+  write(f.root,'bin/ocr', `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] !== 'review') process.exit(0);
+const tmp = process.env.OCR_TMPDIR;
+if (!args.includes('--analysis') || !args.includes('--evidence') || args.includes('--quick')
+    || fs.readFileSync(tmp+'/review.active','utf8') !== 'result') process.exit(2);
+process.on('SIGINT', () => {
+  fs.writeFileSync(args[args.indexOf('--output')+1],JSON.stringify(${JSON.stringify(partial)}));
+  process.exit(1);
+});
+fs.writeFileSync(tmp+'/review.stop','result');
+setTimeout(() => process.exit(3),3000);
+`);
+  const args = f.env('deep-stop', { OCR_MANUAL_REVIEW:'true', OCR_INSTRUCTION:'deep check callers',
+    OCR_REVIEW_DEPTH:'quick', OCR_ANALYSIS:'true', OCR_COLLECTION_DIR:output });
+  const result = f.run(args);
+  assert.equal(result.status,75,result.stderr);
+  assert.equal(fs.readFileSync(path.join(args.OCR_TMPDIR,'review.session'),'utf8'),id);
+  assert.deepEqual(result.posts,[]);
 });
