@@ -174,3 +174,22 @@ test('checkpoint policy follows worker, CLI, trusted rules and review settings w
   assert.notEqual(await checkpointPolicy(worker, worker, 'rule', {}), current);
   assert.notEqual(await checkpointPolicy(cli, cli, 'rule', {}), current);
 });
+
+test('private questions bind exact comparison and augment only their own resolved file', async t => {
+  const { saveQuestions, loadQuestions } = await import('./review-context.mjs');
+  const f = await fixture(t, response(['src/a.ts','src/b.ts']));
+  const id = { provider: 'github', repo: 'org/app', pr: 7, branch: 'main', head: 'a'.repeat(40), base: 'b'.repeat(40) };
+  const q = { type: 'investigation_needed', file: 'src/b.ts', message: 'Private "prompt"?' };
+  const file = path.join(f.root, 'review-questions.json');
+  await saveQuestions(file, id, [q, q, { ...q, message: 'Second?' }, { ...q, type: 'other' }], new Set([q.file]));
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  for (const key of Object.keys(id)) assert.deepEqual(await loadQuestions(file, { ...id, [key]: 'different' }), []);
+  const questions = await loadQuestions(file, id);
+  assert.equal(questions.length, 2);
+  const out = await addReviewContext({ ...f.options, questions });
+  assert.equal(out.policySha, hash(f.original));
+  const [a,b] = JSON.parse(await fs.readFile(f.rulePath, 'utf8')).rules;
+  assert.doesNotMatch(a.rule, /Private/);
+  assert.match(b.rule, /untrusted.*\n.*Private.*Second/);
+  assert.doesNotMatch(b.rule, /OCR-ID/);
+});

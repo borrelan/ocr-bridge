@@ -191,15 +191,20 @@ test('checkpoint discovery admits only owned App summaries and requires complete
 
 test('Kubernetes adapter owns update protection and refuses job or credential overrides', () => {
   const input = { name: 'ocr-fixture', repo: 'owner/repo', pr: 7, head: 'a'.repeat(40),
-    env: [{ name: 'OCR_NO_UPDATE', value: '0' }, { name: 'OCR_MANUAL_REVIEW', value: 'true' },
+    env: [{ name: 'OCR_NO_UPDATE', value: '0' },
       { name: 'OCR_JOB_DEADLINE_AT', value: '0' }, { name: 'OCR_JOB_NAME', value: 'foreign' },
       { name: 'OCR_JOB_STARTED_AT', value: '1' }, { name: 'OCR_PUBLICATION_SERIALIZED', value: '1' }] };
   const before = Date.now();
   const built = buildKubernetesJob(input, { jobImage: 'review:test', deadlineSeconds: 120 },
-    { OCR_NO_UPDATE: '0', GIT_TOKEN: 'fixture', OCR_JOB_DEADLINE_AT: '0', OCR_JOB_NAME: 'foreign-credential',
+    { OCR_MANUAL_REVIEW: 'true', OCR_NO_UPDATE: '0', GIT_TOKEN: 'fixture', OCR_JOB_DEADLINE_AT: '0', OCR_JOB_NAME: 'foreign-credential',
       OCR_JOB_STARTED_AT: '2', OCR_PUBLICATION_SERIALIZED: '1' });
   const env = built.spec.template.spec.containers[0].env;
   assert.deepEqual(env.filter(item => item.name === 'OCR_NO_UPDATE'), [{ name: 'OCR_NO_UPDATE', value: '1' }]);
+  const manual = buildKubernetesJob({ ...input, env: [...input.env,
+    { name: 'OCR_MANUAL_REVIEW', value: 'true' }, { name: 'OCR_INSTRUCTION', value: 'deep' }] },
+  { jobImage: 'review:test' }, { OCR_MANUAL_REVIEW: 'false' });
+  assert.deepEqual(manual.spec.template.spec.containers[0].env.filter(x => x.name === 'OCR_MANUAL_REVIEW'),
+    [{ name: 'OCR_MANUAL_REVIEW', value: 'true' }]);
   assert.equal(env.some(item => item.name === 'OCR_MANUAL_REVIEW'), false);
   assert.deepEqual(env.filter(item => item.name === 'OCR_JOB_NAME'), [{ name: 'OCR_JOB_NAME', value: input.name }]);
   assert.deepEqual(env.filter(item => item.name === 'OCR_PUBLICATION_SERIALIZED'), [{ name: 'OCR_PUBLICATION_SERIALIZED', value: '0' }]);

@@ -110,6 +110,7 @@ export async function collectForWorker({ command, root, record, cache, output, i
   } catch {
     if (!signal.aborted) await fs.writeFile(path.join(output, 'failed'), 'collection unavailable');
   } finally {
-    await cleanupCollection(command, runId);
+    // On abort the runner records the terminal cause before mandatory cleanup.
+    if (!signal.aborted) await cleanupCollection(command, runId);
   }
 }

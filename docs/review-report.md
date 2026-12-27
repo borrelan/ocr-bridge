@@ -48,9 +48,15 @@ retry. The original partial report survives unless the complete child reuses
 every successful item and completes exactly the failed items. Both reports
 remain available to operators. Deep analysis never uses this recovery path.
 
-Low-severity performance observations stay in the summary. The quick report
-groups open questions by file and exact message, shows one example per displayed
-file and retains the full list in the native result.
+Low-severity performance observations stay in the summary. Open questions stay
+out of both public report formats. The native result retains the raw list.
+Complete quick jobs save distinct file/message pairs in private job scratch
+(`tmp/<job>/review-questions.json`, mode 0600). For an explicit `/review deep`
+Docker mounts only that file read-only from the matching successful job.
+The worker checks provider, repository, PR, target branch, base and head
+before adding untrusted leads to each file's existing policy. Missing or
+stale context leaves the full investigation independent. Kubernetes jobs
+have no shared scratch across revisions.
 
 ## Inputs and identity
 

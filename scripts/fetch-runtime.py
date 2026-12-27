@@ -5,12 +5,17 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import urllib.request
 
 
 def digest(path):
-    with path.open('rb') as stream:
+    # Do not follow a concurrent winner's symlink or block on a special file.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise RuntimeError('OCR artifact must be a regular file')
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
@@ -44,7 +49,13 @@ def main():
             raise RuntimeError('OCR release hash mismatch')
         staged.chmod(0o755)
         # Exclusive link preserves a concurrently created artifact; never overwrite it.
-        os.link(staged, destination)
+        try:
+            os.link(staged, destination)
+        except FileExistsError:
+            if digest(destination) != lock['sha256']:
+                raise RuntimeError('Existing OCR artifact differs from the pinned hash')
+            print(f'Pinned OCR {lock["version"]} already verified')
+            return
         print(f'Pinned OCR {lock["version"]} downloaded and verified')
     finally:
         if staged is not None:

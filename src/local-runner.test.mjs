@@ -1217,3 +1217,52 @@ test('quick checkpoint survives an image change once with only pinned read-only 
   assert.ok(!args.some(a=>a.includes('source='+tmp+',')));
   assert.equal(await fs.readFile(path.join(f.root,'results',child,'collection/evidence.json'),'utf8'),'bundle');
 });
+
+test('aborted collector defers cleanup to durable terminal path and retains reason across cleanup failure', async t => {
+  const { collectForWorker } = await import('./source-collection.mjs');
+  const f = await fixture(t);
+  const runner = f.make(); await runner.init();
+  const record = { job: job('cleanup-private'), status: 'running', collecting: true, runId: randomUUID() };
+  let attempts = 0;
+  const command = async () => { if (++attempts === 1) throw new Error('collector unavailable'); return ''; };
+  await collectForWorker({ command, record, root: f.root, output: f.root, signal: AbortSignal.abort() });
+  assert.equal(attempts, 0);
+  runner._command = command;
+  await assert.rejects(runner._finish(record, 'failed', 'pr_closed'), /collector unavailable/);
+  const saved = await f.read(record.job.name);
+  assert.equal(saved.reason, 'pr_closed');
+  assert.equal(saved.cleanupPending, true);
+  runner._inspect = async () => null;
+  await runner._execute(saved, new AbortController().signal);
+  assert.equal((await f.read(record.job.name)).cleanupPending, false);
+  assert.equal(attempts, 2);
+});
+
+test('only manual deep at the same PR revision gets the private read-only question file', async t => {
+  const f = await fixture(t); const runner = f.make(); await runner.init();
+  const request = { repo: 'owner/repo', pr: 7, base: 'main', head: HEAD,
+    cfg: { runner: 'docker', llmUrl: 'https://gateway.example.test/v1', llmModel: 'code-review',
+      concurrency: '2', maxNits: '3', incremental: 'true', language: 'English' } };
+  const quick = buildReviewJob(request);
+  await runner.enqueue(quick);
+  const { cacheKey } = await settled(f, quick.name);
+  const file = path.join(f.root, 'tmp', quick.name, 'review-questions.json');
+  await fs.writeFile(file, 'private', { mode: 0o600 });
+  const deep = { ...request, manual: true, instruction: 'deep check callers' };
+  for (const delta of [{ head: 'c'.repeat(40) }, { base: 'other' }, { pr: 8 }, { repo: 'other/app' },
+    { manual: false }, { instruction: 'deeper' }]) {
+    assert.equal(await runner._questionFile(buildReviewJob({ ...deep, ...delta }), cacheKey), undefined);
+  }
+  const input = buildReviewJob(deep);
+  assert.ok(cacheKey);
+  // Older jobs retained the authority fields on the job before recording the derived key.
+  delete runner.records.get(quick.name).cacheKey;
+  assert.equal(await runner._questionFile(input, 'wrong'), undefined);
+  await runner.enqueue(input);
+  assert.equal((await settled(f, input.name)).status, 'succeeded');
+  const mounts = (await f.events()).filter(e => e.type === 'create').flatMap(e => e.args.filter(a => a.includes('/ocr-private')));
+  assert.deepEqual(mounts, ['type=bind,source=' + file + ',target=/ocr-private/review-questions.json,readonly']);
+  await fs.unlink(file);
+  await fs.symlink('/etc/passwd', file);
+  await assert.rejects(runner._questionFile(input, cacheKey), { code: 'invalid_question_file' });
+});

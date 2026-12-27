@@ -69,8 +69,8 @@ and walkthrough. Its independent verifier can request targeted reads.
 
 A trusted reviewer can request `/review deep` followed by optional guidance
 on the PR. This starts a new full-range investigation at the current head
-using the configured effort and Analysis settings. Recheck the head before
-relying on earlier questions. Both modes retain the normal publication guards.
+using the configured effort and Analysis settings. Docker workers can reuse private quick-review questions
+for the same repository, PR, target branch, comparison base and head. Both modes retain the normal publication guards.
 Existing installations default to `deep` until explicitly switched.
 
 ## Contents

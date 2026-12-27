@@ -29,9 +29,29 @@ keys = {'OCR_DOCKER_BUNDLE', 'OCR_NODE_BINARY', 'OCR_INSTALL_PREFIX', 'OCR_DATA_
 values = {}
 for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
     match = re.match(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$', line)
-    if not match or match[1] not in keys:
+    if not match:
         continue
     key, value = match[1], match[2].strip()
+    # Validate all assignments before selecting bootstrap fields: a quoted
+    # secret must never turn its following lines into apparent configuration.
+    if value.startswith(("'", '"', '`')):
+        quote = value[0]
+        escaped = False
+        closed = False
+        for char in value[1:]:
+            if escaped:
+                escaped = False
+            elif char == '\\' and quote != "'":
+                escaped = True
+            elif char == quote:
+                closed = True
+                break
+        if not closed:
+            sys.exit('prepare-host: multiline settings are not supported')
+    if (len(value) - len(value.rstrip('\\'))) % 2:
+        sys.exit('prepare-host: multiline settings are not supported')
+    if key not in keys:
+        continue
     if key in values:
         sys.exit('prepare-host: duplicate bootstrap setting')
     if value.startswith(("'", '"')):

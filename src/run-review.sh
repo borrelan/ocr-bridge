@@ -546,7 +546,7 @@ RULE_ARGS=(--rule "$TMPD/rule.json")
 
 # Keep policy identity separate from prior-finding context. The latter changes
 # every run and must not masquerade as a changed review policy.
-if [ "$PROVIDER" = github ] && [ -n "${OCR_JOB_STARTED_AT:-}" ]; then
+if [ -n "${OCR_JOB_STARTED_AT:-}" ] && { [ "$PROVIDER" = github ] || [ -f /ocr-private/review-questions.json ]; }; then
   node "$POSTER" --review-context "$TMPD/rule.json" > "$TMPD/review-context.json"
   OCR_REVIEW_POLICY_SHA="$(node -e 'const fs=require("node:fs"); const v=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(!/^[a-f0-9]{64}$/.test(v.policySha))process.exit(1); process.stdout.write(v.policySha)' "$TMPD/review-context.json")"
 else

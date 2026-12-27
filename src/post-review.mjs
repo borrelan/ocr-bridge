@@ -24,7 +24,7 @@ import { apiRequest, githubComments } from './review-api.mjs';
 import { reviewCoverage, reportStatus, unavailableFilters } from './review-coverage.mjs';
 import { lifecycleContext, publishGithubLifecycle, discoverHistory } from './github-review-lifecycle.mjs';
 import { planLifecycle, readLifecycle, legacyFingerprint } from './review-lifecycle.mjs';
-import { addReviewContext } from './review-context.mjs';
+import { addReviewContext, saveQuestions, loadQuestions } from './review-context.mjs';
 import { overlaps, resolveOutdated } from './review-threads.mjs';
 export { overlaps, resolveOutdated } from './review-threads.mjs';
 
@@ -378,37 +378,6 @@ export const buildSummary = ({
     if (incomplete.length > MAX_DETAILS) lines.push(`- …and ${incomplete.length - MAX_DETAILS} more`);
     lines.push('', '</details>');
   }
-  const questions = notices.filter(w => w?.type === 'investigation_needed');
-  if (questions.length) {
-    lines.push('', '#### Questions for deeper review', '');
-    // Presentation only: retain exact path/message identity and the raw warnings.
-    /** @type {Map<string, Set<string>>} */
-    const byFile = new Map();
-    let unique = 0;
-    for (const question of questions) {
-      const file = String(question.file ?? '');
-      const message = String(question.message ?? '');
-      if (!byFile.has(file)) byFile.set(file, new Set());
-      const messages = byFile.get(file);
-      if (!messages.has(message)) { messages.add(message); unique++; }
-    }
-    const consolidated = questions.length > MAX_DETAILS || byFile.size < questions.length;
-    if (consolidated) lines.push(`${unique} unique questions across ${byFile.size} files.`, '');
-    const detail = value => safeInline(value.length > 500
-      ? `${value.slice(0, 500).replace(/[\uD800-\uDBFF]$/, '')}… (truncated)` : value);
-    let shown = 0, represented = 0;
-    for (const [file, messages] of byFile) {
-      if (shown === MAX_DETAILS) break;
-      const remaining = messages.size - 1;
-      lines.push(`- \`${detail(file)}\` — ${detail(messages.values().next().value)}`
-        + (remaining ? ` (${remaining} more unique question${remaining === 1 ? '' : 's'})` : ''));
-      shown++; represented += messages.size;
-    }
-    if (byFile.size > shown) {
-      lines.push(`- …${unique - represented} unique questions omitted across ${byFile.size - shown} additional files`);
-    }
-    if (consolidated) lines.push('', '_Full question list retained in the review result._');
-  }
   const warnings = [...notices.filter(w => !['quick_review', 'investigation_needed'].includes(w?.type)), ...publicationWarnings];
   if (warnings.length > 0) {
     lines.push('', '<details><summary>Reviewer warnings</summary>', '');
@@ -687,6 +656,8 @@ export async function main() {
     process.env.GITEA_BOT_LOGIN = user.login;
   }
 
+  const identity = { provider, repo: repo.toLowerCase(), pr: Number(pr), branch: process.env.BASE_REF,
+    base: process.env.OCR_FROM_SHA, head: sha };
   if (contextRequest) {
     const rulePath = args[1];
     const policySha = createHash('sha256').update(fs.readFileSync(rulePath)).digest('hex');
@@ -702,8 +673,10 @@ export async function main() {
           coveredPaths: [], allowResolution: false, legacyComments: comments }).ledger.items;
       }
     }
+    const questions = process.env.OCR_REVIEW_DEPTH === 'deep' && process.env.OCR_MANUAL_REVIEW === 'true'
+      ? await loadQuestions('/ocr-private/review-questions.json', identity) : [];
     const output = await addReviewContext({ rulePath, repo: process.env.OCR_WORKDIR || process.cwd(),
-      from: process.env.OCR_FROM_REF, to: `origin/pr-${pr}`, items });
+      from: process.env.OCR_FROM_REF, to: `origin/pr-${pr}`, items, questions });
     console.log(JSON.stringify(output));
     return;
   }
@@ -715,6 +688,11 @@ export async function main() {
 
   const resultPath = args[0] || '/tmp/result.json';
   const data = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+  if (process.env.OCR_REVIEW_DEPTH === 'quick' && process.env.OCR_JOB_NAME && process.env.OCR_TMPDIR
+      && reportStatus(data) === 'Complete' && data.manifest.input?.resolved_head === identity.head
+      && data.manifest.input?.resolved_base === identity.base) {
+    await saveQuestions(process.env.OCR_TMPDIR + '/review-questions.json', identity, data.warnings, reviewCoverage(data).coveredPaths);
+  }
   const receiverStatus = unavailableFilters(data).length ? reportStatus(data).toLowerCase() : data.status || 'success';
   const findings = validatedCandidates(data).map(finding => {
     if (!finding || typeof finding !== 'object' || provider === 'gitea') return finding;

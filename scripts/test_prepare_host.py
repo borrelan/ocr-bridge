@@ -73,6 +73,31 @@ put /etc/systemd/system/gitreview.service 0644 < desired
         self.assertFalse(marker.exists())
         self.assertIn("missing bundled executable: docker", result.stderr)
 
+    def test_multiline_secrets_cannot_supply_bootstrap_assignments(self):
+        marker = self.root / "unexpected-multiline-execution"
+        for opener, closer in (("'", "'"), ('"', '"'), ("`", "`"), ("literal\\", ""), ('"literal"\\', "")):
+            for mode in ("--plan", "--apply"):
+                with self.subTest(opener=opener, mode=mode):
+                    secret = f"{opener}\nOCR_DATA_ROOT=/fake\n$(touch {marker}){closer}"
+                    values = {key: value for key, value in self.base.items() if key != "OCR_DATA_ROOT"}
+                    result = self.run_plan(dict(values, GITHUB_WEBHOOK_SECRET=secret), {}, mode)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stderr, "prepare-host: multiline settings are not supported\n")
+                    self.assertEqual(result.stdout, "")
+                    self.assertFalse(marker.exists())
+
+    def test_single_line_quoted_secrets_remain_literal(self):
+        marker = self.root / "unexpected-quoted-execution"
+        for quote in ("'", '"', "`"):
+            with self.subTest(quote=quote):
+                result = self.run_plan(dict(self.base, GITHUB_WEBHOOK_SECRET=f"{quote}$(touch {marker}){quote}"), {})
+                self.assertIn("missing bundled executable: docker", result.stderr)
+                self.assertFalse(marker.exists())
+        for value in ('"a\\\"b"', "'a\"b'", "'literal\\'", "literal\\\\"):
+            with self.subTest(value=value):
+                result = self.run_plan(dict(self.base, GITHUB_WEBHOOK_SECRET=value), {})
+                self.assertIn("missing bundled executable: docker", result.stderr)
+
     def test_quoted_paths_are_literal_and_duplicate_bootstrap_fields_are_refused(self):
         quoted = {key: "'" + value + "'" for key, value in self.base.items()}
         result = self.run_plan(quoted, {})

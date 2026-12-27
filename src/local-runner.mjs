@@ -599,15 +599,17 @@ export class LocalRunner {
     if (record.cancelReason && reason !== 'container_ownership_mismatch' && (container || !record.runId)) {
       status = 'failed'; reason = record.cancelReason;
     }
-    if (record.collecting) await cleanupCollection(this._command.bind(this), record.runId);
-    Object.assign(record, { status, reason, finishedAt: new Date().toISOString(), cleanupPending: Boolean(container) });
+    Object.assign(record, { status, reason, finishedAt: new Date().toISOString(), cleanupPending: Boolean(container || record.collecting) });
     if (container) record.exitCode = container.state.ExitCode;
     // Persist terminal outcome before deleting Docker's last exit evidence.
     await this._save(record);
+    if (record.collecting) await cleanupCollection(this._command.bind(this), record.runId);
     if (container) {
       const current = await this._inspect(record);
       if (current?.state.Running) throw fault('termination_uncertain');
       if (current) await this._command(['rm', current.id]);
+    }
+    if (record.cleanupPending) {
       record.cleanupPending = false;
       await this._save(record);
     }
@@ -625,6 +627,24 @@ export class LocalRunner {
     await collectForWorker({ command: this._command.bind(this), root: this.realRoot, record, cache, output,
       image: this.image, analysis: this.analysisImage, docker: this.docker, uid: this.uid, gid: this.gid,
       signal, deadline: Number(env.OCR_JOB_DEADLINE_AT) });
+  }
+
+  async _questionFile(job, cacheKey) {
+    if (!manualJob(job) || !/^deep(\s|$)/.test(instruction(job))) return;
+    const branch = j => j.env.find(e => e.name === 'BASE_REF')?.value;
+    const prior = [...this.records.values()].filter(r => r.status === 'succeeded' && !r.cleanupPending
+      && sameHead(r.job, job) && branch(r.job) === branch(job)
+      && (r.cacheKey ?? repositoryCacheKey(r.job, {})) === cacheKey
+      && !(manualJob(r.job) && /^deep(\s|$)/.test(instruction(r.job))))
+      .sort((a,b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt))[0];
+    if (!prior) return;
+    const file = path.join(this.realRoot, 'tmp', prior.job.name, 'review-questions.json');
+    let stat;
+    try { stat = await fs.lstat(file); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > LOG_LIMIT
+        || await fs.realpath(file) !== file) throw fault('invalid_question_file');
+    return file;
   }
 
   async _resumeInputs(record, env, cacheKey) {
@@ -673,8 +693,7 @@ export class LocalRunner {
       await this.serial;
       if (record.cleanupPending && !['queued', 'running'].includes(record.status)) {
         container = await this._inspect(record);
-        if (!container) { record.cleanupPending = false; await this._save(record); return; }
-        if (container.state.Running) throw fault('termination_uncertain');
+        if (container?.state.Running) throw fault('termination_uncertain');
         await this._finish(record, record.status, record.reason, container); return;
       }
       if (record.cancelReason) {
@@ -684,16 +703,7 @@ export class LocalRunner {
       }
       if (recovering) {
         container = await this._inspect(record);
-        if (!container) {
-          if (record.cleanupPending && record.status !== 'running') {
-            record.cleanupPending = false; await this._save(record); return;
-          }
-          await this._finish(record, 'ambiguous', 'container_missing'); return;
-        }
-        if (record.cleanupPending && record.status !== 'running') {
-          if (container.state.Running) throw fault('termination_uncertain');
-          await this._finish(record, record.status, record.reason, container); return;
-        }
+        if (!container) { await this._finish(record, 'ambiguous', 'container_missing'); return; }
       } else {
         await this._directory('workspaces/' + record.job.name, true);
         await this._directory('tmp/' + record.job.name, true);
@@ -711,6 +721,7 @@ export class LocalRunner {
             || typeof v !== 'string' || v.length > 16384 || /[\r\n\0]/.test(v)
             || Object.hasOwn(FIXED, k) || ['REPO', 'PR_NUMBER', 'HEAD_SHA', 'OCR_POSTER'].includes(k))) throw fault('invalid_credentials');
         const cacheKey = repositoryCacheKey(record.job, dynamic);
+        const questions = await this._questionFile(record.job, cacheKey);
         const resume = record.resumeOf ? await this._resumeInputs(record, dynamic, cacheKey) : null;
         await this._directory('cache/git');
         const cache = await this._directory('cache/git/' + cacheKey, true);
@@ -725,9 +736,9 @@ export class LocalRunner {
             }
           }
           await this._storage([path.join(this.realRoot, 'workspaces', record.job.name), path.join(this.realRoot, 'tmp', record.job.name)]);
+          record.cacheKey = cacheKey;
           if (this.analysisImage) {
             record.collecting = true;
-            record.cacheKey = cacheKey;
             record.analysisImage = this.analysisImage;
             record.image = this.image;
           }
@@ -763,6 +774,7 @@ export class LocalRunner {
         }
         if (resume) args.push('--mount', 'type=bind,source=' + resume.result + ',target=/ocr-resume/result.json,readonly',
           '--mount', 'type=bind,source=' + resume.journal + ',target=/ocr-resume/session.jsonl,readonly');
+        if (questions) args.push('--mount', 'type=bind,source=' + questions + ',target=/ocr-private/review-questions.json,readonly');
         args.push(this.image);
         await this.serial;
         if (record.cancelReason) { await this._finish(record, 'failed', record.cancelReason); return; }
@@ -815,6 +827,7 @@ export class LocalRunner {
       }
     } catch (e) {
       if (logger) await logger.close().catch(() => {});
+      if (record.cleanupPending) throw e;
       // Unknown exceptions may contain provider secrets. Persist finite codes
       // only. Failure to inspect/stop/save halts scheduling until recovery.
       if (record.status === 'queued' && signal.aborted && !record.cancelReason) return;
