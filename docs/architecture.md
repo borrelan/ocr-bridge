@@ -41,6 +41,20 @@ settles owned workers and releases the lock by closing stdin. Queued jobs
 remain durable for restart. The 90-second stop timeout still applies to
 the service control group. Docker containers are outside that group.
 
+During an orderly receiver stop, an active managed quick review with unlimited
+task and token budgets has up to 22 seconds to flush its native journal. Only a
+validated checkpoint exit (75) permits a successor. Startup derives one durable
+job name from the original run ID, rechecks the open PR and exact head and
+preserves the original deadline. The replacement image receives only the prior
+report and journal as read-only inputs and the same analyzer bundle. It must
+pass native repository, source, rule, evidence and model compatibility checks.
+Only complete coverage of the original partition can reach publication.
+
+An abrupt kill may leave no manifest. An incompatible checkpoint, missing
+journal or changed analyzer image fails closed. A receiver crash with a live
+worker still reattaches to that same container. Close and supersession never
+request a checkpoint. Deep reviews and preparation have no native handoff.
+
 Both worker modes check the same provider state again before any OCR command or
 checkout. This covers Kubernetes Pending Jobs that start after a close delivery
 was missed. Closed PRs exit with code 3; unknown provider state exits with code 1.

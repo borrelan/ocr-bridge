@@ -50,12 +50,16 @@ export const reportStatus = (data) => {
 };
 
 // Only a complete child of this exact partial can replace the publication input.
-export function quickRecovery(parent, base, head, child) {
+export function quickRecovery(parent, base, head, child, restart = false) {
   const bound = d => d?.manifest?.input?.resolved_base === base
     && d.manifest.input.resolved_head === head && d.session_id === d.manifest.run_id
     && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(d.session_id);
-  if (!bound(parent) || reportStatus(parent) !== 'Partial' || parent.manifest.terminal_state !== 'partial'
-      || !unavailableFilters(parent).length) return '';
+  if (!bound(parent)) return '';
+  // Native SIGINT preserves settled items but classifies the run as failed.
+  const cancelled = restart && parent.status === 'failed' && parent.manifest.terminal_state === 'failed'
+    && parent.manifest.run_failure?.classification === 'cancelled';
+  if (!cancelled && (reportStatus(parent) !== 'Partial' || parent.manifest.terminal_state !== 'partial')) return '';
+  if (restart ? parent.manifest.operation !== 'review' : !unavailableFilters(parent).length) return '';
   const { counts, coveredPaths } = reviewCoverage(parent);
   if (!coveredPaths.size || !counts.failed || counts.waived) return '';
   if (child === undefined) return parent.session_id;

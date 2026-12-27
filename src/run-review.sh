@@ -582,7 +582,13 @@ fi
 do_review() {
   local result=$1 logname=$2
   shift 2
-  "${COMMAND[@]}" --interrupt ocr review \
+  local stem=''
+  if [ "$OCR_REVIEW_DEPTH" = quick ] && [ -n "${OCR_COLLECTION_DIR:-}" ] &&
+      [ "${OCR_MAX_TOKENS_BUDGET:-0}" = 0 ] && [ "${OCR_TASK_TIMEOUT:-0}" = 0 ]; then
+    stem=$result
+    printf '%s' "$stem" >"$TMPD/review.active" || return 1
+  fi
+  OCR_CHECKPOINT_OUTPUT="$stem" "${COMMAND[@]}" --interrupt ocr review \
     --from "${OCR_FROM_SHA}" \
     --to "origin/pr-${PR_NUMBER}" \
     --format json \
@@ -597,37 +603,74 @@ do_review() {
 }
 
 recovery_id() {
-  node --input-type=module - "$WORKER_DIR/review-coverage.mjs" "$OCR_FROM_SHA" "$HEAD_SHA" "$TMPD/result.json" "$@" <<'JS'
+  node --input-type=module - "$WORKER_DIR/review-coverage.mjs" "$OCR_FROM_SHA" "$HEAD_SHA" "$@" <<'JS'
 import fs from 'node:fs';
-const [, , modulePath, base, head, parent, child] = process.argv;
+const [, , modulePath, base, head, mode, parent, child] = process.argv;
 const { quickRecovery } = await import(modulePath);
 const read = path => JSON.parse(fs.readFileSync(path, 'utf8'));
-const id = quickRecovery(read(parent), base, head, child ? read(child) : undefined);
+const id = quickRecovery(read(parent), base, head, child ? read(child) : undefined, mode === 'restart');
 if (!id) process.exit(1);
 console.log(id);
 JS
 }
 
+finish_checkpoint() {
+  local code=$1 file=$2 id
+  rm -f "$TMPD/review.active"
+  if [ "$code" = 75 ] && [ -f "$TMPD/review.stop" ]; then
+    if id=$(recovery_id restart "$TMPD/$file.json") && printf '%s' "$id" >"$TMPD/review.session"; then
+      exit 75
+    fi
+    log "interrupted review did not produce a reusable manifest"
+    exit 1
+  fi
+}
+
 trap - ERR
 set +e
-do_review result ocr
-rc=$?
-if [ "$OCR_REVIEW_DEPTH" = quick ] && [ "$rc" = 1 ] && [ -s "$TMPD/result.json" ]; then
-  # Keep the original report on any recovery failure. Never replay all files on fallback.
-  if [ "${OCR_MAX_TOKENS_BUDGET:-0}" = 0 ] && [ "${OCR_TASK_TIMEOUT:-0}" = 0 ] &&
-      resume=$(recovery_id) && node "$WORKER_DIR/review-api.mjs" --check-open; then
-    log "resuming failed quick review items from $resume"
-    if do_review retry retry --resume "$resume" && recovery_id "$TMPD/retry.json" >/dev/null &&
-        cp "$TMPD/result.json" "$TMPD/partial.json" && mv "$TMPD/retry.json" "$TMPD/result.json"; then
-      rc=0
-    fi
+if [ -n "${OCR_RESUME_SESSION:-}" ]; then
+  parent=/ocr-resume/result.json
+  if [ "$OCR_REVIEW_DEPTH" != quick ] || [ -z "${OCR_COLLECTION_DIR:-}" ] ||
+      ! previous=$(recovery_id restart "$parent") || [ "$previous" != "$OCR_RESUME_SESSION" ] ||
+      ! mkdir -p "$OCR_HOME/sessions/workspace-repo" ||
+      ! ln -s /ocr-resume/session.jsonl "$OCR_HOME/sessions/workspace-repo/$previous.jsonl" ||
+      ! node "$WORKER_DIR/review-api.mjs" --check-open; then
+    log "incompatible restart checkpoint"
+    exit 1
   fi
-elif [ "${rc}" -ne 0 ] || [ ! -s "$TMPD/result.json" ]; then
-  if [ -n "${OCR_LLM_FALLBACK_MODEL:-}" ] && [ "$rc" != 124 ] && [ "$rc" != 130 ] && [ "$rc" != 137 ] && [ "$rc" != 143 ]; then
-    log "primary review failed (rc=${rc}); retrying with ${OCR_LLM_FALLBACK_MODEL}"
-    ocr config set llm.model "${OCR_LLM_FALLBACK_MODEL}"
-    do_review result ocr
-    rc=$?
+  do_review result ocr --resume "$previous"
+  rc=$?
+  finish_checkpoint "$rc" result
+  if [ "$rc" != 0 ] || ! recovery_id restart "$parent" "$TMPD/result.json" >/dev/null; then
+    log "resume failed or child coverage differs from checkpoint"
+    tail -n 10 "$TMPD/ocr.stderr" >&2
+    exit 1
+  fi
+else
+  do_review result ocr
+  rc=$?
+  finish_checkpoint "$rc" result
+  if [ "$OCR_REVIEW_DEPTH" = quick ] && [ "$rc" = 1 ] && [ -s "$TMPD/result.json" ]; then
+    # Keep the original report on any recovery failure. Never replay all files on fallback.
+    if [ "${OCR_MAX_TOKENS_BUDGET:-0}" = 0 ] && [ "${OCR_TASK_TIMEOUT:-0}" = 0 ] &&
+        resume=$(recovery_id retry "$TMPD/result.json") && node "$WORKER_DIR/review-api.mjs" --check-open; then
+      log "resuming failed quick review items from $resume"
+      do_review retry retry --resume "$resume"
+      retry_rc=$?
+      finish_checkpoint "$retry_rc" retry
+      if [ "$retry_rc" = 0 ] && recovery_id retry "$TMPD/result.json" "$TMPD/retry.json" >/dev/null &&
+          cp "$TMPD/result.json" "$TMPD/partial.json" && mv "$TMPD/retry.json" "$TMPD/result.json"; then
+        rc=0
+      fi
+    fi
+  elif [ "${rc}" -ne 0 ] || [ ! -s "$TMPD/result.json" ]; then
+    if [ -n "${OCR_LLM_FALLBACK_MODEL:-}" ] && [ "$rc" != 124 ] && [ "$rc" != 130 ] && [ "$rc" != 137 ] && [ "$rc" != 143 ]; then
+      log "primary review failed (rc=${rc}); retrying with ${OCR_LLM_FALLBACK_MODEL}"
+      ocr config set llm.model "${OCR_LLM_FALLBACK_MODEL}"
+      do_review result ocr
+      rc=$?
+      finish_checkpoint "$rc" result
+    fi
   fi
 fi
 set -e

@@ -57,3 +57,19 @@ test('an unresponsive command is forcibly stopped within the publication reserve
   const pid = Number(fs.readFileSync(pidfile, 'utf8'));
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
+
+test('managed interruption waits for native flush and leaves ordinary commands alone', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-checkpoint-'));
+  t.after(() => fs.rmSync(dir, {recursive:true,force:true}));
+  const env = { OCR_TMPDIR:dir, OCR_CHECKPOINT_OUTPUT:'result' };
+  const child = `
+    const fs = require('node:fs');
+    process.once('SIGINT', () => { process.stdout.write('flushed'); process.exit(1); });
+    fs.writeFileSync(process.env.OCR_TMPDIR + '/review.stop', 'result');
+    setInterval(() => {}, 500);
+  `;
+  const stopped = run(['--interrupt', process.execPath, '-e', child], env);
+  assert.equal(stopped.status,75,stopped.stderr);
+  assert.equal(stopped.stdout,'flushed');
+  assert.equal(run([process.execPath,'-e','setTimeout(()=>process.exit(7),500)'],env).status,7);
+});

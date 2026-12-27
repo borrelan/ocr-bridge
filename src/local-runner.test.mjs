@@ -36,6 +36,7 @@ const lookup = key => files().map(n => path.join(root, n)).find(f => { const c =
 const write = (file, c) => { fs.writeFileSync(file + '.new', JSON.stringify(c)); fs.renameSync(file + '.new', file); };
 const fail = text => { process.stderr.write(text); process.exit(1); };
 event(command);
+if (command === 'ps' && args.some(a => a.startsWith('label=ocr-bridge.collect='))) process.exit(0);
 if (command === 'create') {
   const hold = args.find(value => value.startsWith('FAKE_CREATE_HOLD_MS='));
   if (hold) await new Promise(resolve => setTimeout(resolve, Number(hold.split('=')[1])));
@@ -1163,4 +1164,56 @@ test('collector scratch is private, local to its run and retained until the prod
   await cleanupCollection(absent, run);
   await assert.rejects(fs.stat(first), {code:'ENOENT'});
   assert.ok((await fs.stat(second)).isDirectory());
+});
+
+test('quick checkpoint survives an image change once with only pinned read-only inputs', async t => {
+  const f = await fixture(t);
+  const digest = c => 'sha256:' + c.repeat(64);
+  const cfg = { image: digest('a'), analysisImage: digest('b'), verifyHead: true,
+    checkJob: async () => ({state:'open',head:HEAD}),
+    resolveEnv: async () => ({...credentials, OCR_REVIEW_DEPTH:'quick', FAKE_EXIT:'75', FAKE_HOLD_MS:'700'}) };
+  const old = f.make(cfg);
+  await old.init();
+  const name = 'ocr-upgrade';
+  await old.enqueue(job(name));
+  await until(async () => (await f.events()).some(e => e.type === 'running'));
+  const tmp = path.join(f.root,'tmp',name);
+  const id = randomUUID();
+  const dir = path.join(tmp,'ocr-home/.opencodereview/sessions/workspace-repo');
+  await fs.mkdir(dir,{recursive:true});
+  await fs.writeFile(path.join(dir,id+'.jsonl'),'journal');
+  await fs.writeFile(path.join(tmp,'result.json'), JSON.stringify({session_id:id}));
+  await fs.writeFile(path.join(tmp,'review.session'),id);
+  await fs.writeFile(path.join(f.root,'results',name,'collection/evidence.json'),'bundle');
+  await fs.writeFile(path.join(tmp,'review.active'),'result');
+  await old.close();
+  assert.equal((await f.read(name)).reason,'checkpointed');
+  assert.equal(await fs.readFile(path.join(tmp,'review.stop'),'utf8'),'result');
+  const updated = { ...cfg, image:digest('c'), resolveEnv: async () => ({ ...credentials, OCR_REVIEW_DEPTH:'quick' }) };
+  const next = f.make(updated); await next.init();
+  const child = 'ocr-resume-' + (await f.read(name)).runId;
+  const done = await settled(f,child);
+  assert.equal(done.status,'succeeded');
+  assert.equal(done.deadlineAt,(await f.read(name)).deadlineAt);
+  assert.equal(done.resumeOf,name);
+  const parent = await f.read(name);
+  for (const mismatch of [{resumeOf:'unknown'}, {deadlineAt:done.deadlineAt+1},
+    {job:{...done.job,head:'b'.repeat(40)}}]) {
+    await assert.rejects(next._resumeInputs({...done,...mismatch},{OCR_REVIEW_DEPTH:'quick'},parent.cacheKey),
+      {code:'invalid_resume_parent'});
+  }
+  const priorJournal=path.join(dir,id+'.jsonl');
+  await fs.rename(priorJournal,priorJournal+'.saved');
+  await fs.symlink(priorJournal+'.saved',priorJournal);
+  await assert.rejects(next._resumeInputs(done,{OCR_REVIEW_DEPTH:'quick'},parent.cacheKey),{code:'invalid_resume_file'});
+  await next.close();
+  const restart = f.make(updated); await restart.init(); await restart.close();
+  const creates = (await f.events()).filter(e=>e.type==='create');
+  assert.equal(creates.length,2);
+  const args = creates[1].args;
+  assert.equal(args.at(-1),updated.image);
+  assert.ok(args.includes('OCR_RESUME_SESSION='+id));
+  for (const file of ['result.json',id+'.jsonl']) assert.ok(args.some(a=>a.includes('/'+file+',target=/ocr-resume/') && a.endsWith(',readonly')));
+  assert.ok(!args.some(a=>a.includes('source='+tmp+',')));
+  assert.equal(await fs.readFile(path.join(f.root,'results',child,'collection/evidence.json'),'utf8'),'bundle');
 });

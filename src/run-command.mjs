@@ -1,5 +1,7 @@
 // One command in the existing review job; the runner remains its lifecycle owner.
 // Reserve time for native result flushing and the existing GitHub/Gitea publisher.
+import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 const args = process.argv.slice(2);
@@ -29,6 +31,19 @@ if (!args.length || (deadline !== undefined && (!Number.isSafeInteger(deadline) 
     child.kill(interrupt ? 'SIGINT' : 'SIGTERM');
     hardTimer = setTimeout(killGroup, 15000);
   };
+  // Only the native quick-review process owns this marker. A service stop
+  // asks it to flush the manifest before Docker's attachment is cancelled.
+  let poll, checkpoint = false;
+  const tmp = process.env.OCR_TMPDIR;
+  const stem = process.env.OCR_CHECKPOINT_OUTPUT;
+  if (interrupt && tmp && ['result','retry'].includes(stem)) {
+    poll = setInterval(() => {
+      if (!requested && fs.existsSync(path.join(tmp, 'review.stop'))) {
+        checkpoint = true;
+        stop('SIGINT');
+      }
+    }, 250);
+  }
   const budgetTimer = deadline === undefined ? undefined : setTimeout(() => {
     expired = true;
     console.error('[ocr-job] execution budget exhausted; flushing native results');
@@ -38,9 +53,9 @@ if (!args.length || (deadline !== undefined && (!Number.isSafeInteger(deadline) 
   process.once('SIGTERM', onTerm); process.once('SIGINT', onInt);
   child.once('error', () => { console.error('[ocr-job] command could not start'); process.exitCode = 1; });
   child.once('close', code => {
-    clearTimeout(budgetTimer); clearTimeout(hardTimer);
+    clearInterval(poll); clearTimeout(budgetTimer); clearTimeout(hardTimer);
     process.removeListener('SIGTERM', onTerm); process.removeListener('SIGINT', onInt);
     killGroup();
-    process.exitCode ||= expired ? 124 : requested ? (requested === 'SIGINT' ? 130 : 143) : code ?? 1;
+    process.exitCode ||= checkpoint ? 75 : expired ? 124 : requested ? (requested === 'SIGINT' ? 130 : 143) : code ?? 1;
   });
 }

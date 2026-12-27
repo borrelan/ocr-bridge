@@ -17,7 +17,7 @@ const META_LIMIT = 128 * 1024;
 const SECRET = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIALS?|API_KEY|ACCESS_KEY)(?:$|_)/i;
 const FIXED = { HOME: '/tmp/ocr-home', OCR_HOME: '/tmp/ocr-home', OCR_TMPDIR: '/tmp',
   TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '', OCR_JOB_NAME: '', OCR_JOB_STARTED_AT: '',
-  OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '', OCR_COLLECTION_DIR: '', OCR_ANALYSIS_IMAGE: '' };
+  OCR_RESUME_SESSION: '', OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '', OCR_COLLECTION_DIR: '', OCR_ANALYSIS_IMAGE: '' };
 const plain = v => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 const validJobName = name => typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(name);
 const validRef = v => typeof v === 'string' && v.length > 0 && v.length <= 1024
@@ -139,6 +139,20 @@ export class LocalRunner {
       }
       if ([...this.records.values()].filter(r => r.status === 'running').length > this.maxRunning)
         throw fault('recovery_limit', 'recovered running jobs exceed maxRunning; reconcile before startup');
+      // A deterministic successor also covers a crash between saving the exit
+      // and admitting the replacement. Never reconstruct work from a directory.
+      for (const parent of this.records.values()) {
+        if (parent.reason !== 'checkpointed' || parent.status !== 'failed' || parent.exitCode !== 75
+          || parent.cancelReason || !parent.checkpoint || !/^[a-f0-9-]{36}$/.test(parent.runId)) continue;
+        const name = 'ocr-resume-' + parent.runId;
+        if (this.records.has(name) || [...this.records.values()].some(other =>
+          other !== parent && sameRequest(parent.job, other.job) &&
+          (ACTIVE.has(other.status) || other.createdAt > parent.createdAt))) continue;
+        const record = { version: 1, status: 'queued', createdAt: parent.createdAt,
+          job: { ...parent.job, name }, resumeOf: parent.job.name, deadlineAt: parent.deadlineAt };
+        await this._save(record);
+        this.records.set(name, record);
+      }
       const checked = new Map();
       for (const record of this.records.values()) {
         if (!['queued', 'running'].includes(record.status) || record.cancelReason) continue;
@@ -613,6 +627,34 @@ export class LocalRunner {
       signal, deadline: Number(env.OCR_JOB_DEADLINE_AT) });
   }
 
+  async _resumeInputs(record, env, cacheKey) {
+    const parent = this.records.get(record.resumeOf);
+    if (!parent || !Number.isSafeInteger(parent.deadlineAt) || parent.deadlineAt !== record.deadlineAt
+      || parent.deadlineAt <= Date.now() + 60000 || parent.reason !== 'checkpointed' || parent.status !== 'failed' || parent.cleanupPending
+      || parent.cancelReason || parent.exitCode !== 75 || record.job.name !== 'ocr-resume-' + parent.runId
+      || !sameRequest(parent.job, record.job) || JSON.stringify(parent.job.env) !== JSON.stringify(record.job.env)
+      || !this.verifyHead || !this.analysisImage || env.OCR_REVIEW_DEPTH !== 'quick'
+      || ['OCR_MAX_TOKENS_BUDGET','OCR_TASK_TIMEOUT'].some(k => (env[k] ?? parent.job.env.find(e => e.name === k)?.value ?? '0') !== '0')
+      || parent.analysisImage !== this.analysisImage || parent.cacheKey !== cacheKey
+      || !['result','retry'].includes(parent.checkpoint)) throw fault('invalid_resume_parent');
+    const tmp = path.join(this.realRoot, 'tmp', parent.job.name);
+    const file = async (name, max = Infinity) => {
+      const stat = await fs.lstat(name);
+      if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > max || await fs.realpath(name) !== name)
+        throw fault('invalid_resume_file');
+      return name;
+    };
+    const id = await fs.readFile(await file(path.join(tmp, 'review.session'), 36), 'utf8');
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) throw fault('invalid_resume_id');
+    const result = await file(path.join(tmp, parent.checkpoint + '.json'));
+    const journal = await file(path.join(tmp, 'ocr-home/.opencodereview/sessions/workspace-repo', id + '.jsonl'));
+    const bundle = await file(path.join(this.realRoot, 'results', parent.job.name, 'collection/evidence.json'), 8 * 1024 * 1024);
+    const output = await this._directory('results/' + record.job.name + '/collection', true);
+    await fs.copyFile(bundle, path.join(output, 'evidence.json'), fsFlags.COPYFILE_EXCL);
+    await fs.chown(path.join(output, 'evidence.json'), this.uid, this.gid);
+    return { id, result, journal };
+  }
+
   async _execute(record, signal) {
     let container;
     let logger;
@@ -669,6 +711,7 @@ export class LocalRunner {
             || typeof v !== 'string' || v.length > 16384 || /[\r\n\0]/.test(v)
             || Object.hasOwn(FIXED, k) || ['REPO', 'PR_NUMBER', 'HEAD_SHA', 'OCR_POSTER'].includes(k))) throw fault('invalid_credentials');
         const cacheKey = repositoryCacheKey(record.job, dynamic);
+        const resume = record.resumeOf ? await this._resumeInputs(record, dynamic, cacheKey) : null;
         await this._directory('cache/git');
         const cache = await this._directory('cache/git/' + cacheKey, true);
         const launch = await this._exclusive(async () => {
@@ -682,8 +725,14 @@ export class LocalRunner {
             }
           }
           await this._storage([path.join(this.realRoot, 'workspaces', record.job.name), path.join(this.realRoot, 'tmp', record.job.name)]);
-          if (this.analysisImage) record.collecting = true;
+          if (this.analysisImage) {
+            record.collecting = true;
+            record.cacheKey = cacheKey;
+            record.analysisImage = this.analysisImage;
+            record.image = this.image;
+          }
           Object.assign(record, { status: 'running', runId: randomUUID(), containerName: 'ocrjob-' + record.job.name, startedAt: new Date().toISOString() });
+          record.deadlineAt = Math.min(record.deadlineAt ?? Infinity, Date.parse(record.startedAt) + this.deadlineSeconds * 1000);
           await this._save(record); return true;
         });
         if (!launch) {
@@ -693,13 +742,14 @@ export class LocalRunner {
         const publicEnv = Object.fromEntries(record.job.env.map(e => [e.name, e.value]));
         for (const key of Object.keys(dynamic)) delete publicEnv[key];
         Object.assign(publicEnv, FIXED, { REPO: record.job.repo, PR_NUMBER: String(record.job.pr), HEAD_SHA: record.job.head,
+          OCR_RESUME_SESSION: resume?.id || '',
           OCR_JOB_NAME: record.job.name,
           OCR_JOB_STARTED_AT: String(Date.parse(record.startedAt)),
           OCR_GIT_CACHE_DIR: cache,
           OCR_COLLECTION_DIR: this.analysisImage ? '/ocr-evidence' : '',
           OCR_ANALYSIS_IMAGE: this.analysisImage,
           OCR_PUBLICATION_SERIALIZED: this.maxRunning === 1 ? '1' : '0',
-          OCR_JOB_DEADLINE_AT: String(Date.parse(record.startedAt) + this.deadlineSeconds * 1000) });
+          OCR_JOB_DEADLINE_AT: String(record.deadlineAt) });
         const args = ['create', '--name', record.containerName, '--log-driver=none', '--network=host', '--read-only',
           '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=4g', '--cpus=2', `--user=${this.uid}:${this.gid}`,
           '--label', 'ocr-bridge.root=' + this.rootLabel, '--label', 'ocr-bridge.job=' + record.job.name, '--label', 'ocr-bridge.run=' + record.runId,
@@ -711,6 +761,8 @@ export class LocalRunner {
           const output = await this._directory('results/' + record.job.name + '/collection', true);
           args.push('--mount', 'type=bind,source=' + output + ',target=/ocr-evidence,readonly');
         }
+        if (resume) args.push('--mount', 'type=bind,source=' + resume.result + ',target=/ocr-resume/result.json,readonly',
+          '--mount', 'type=bind,source=' + resume.journal + ',target=/ocr-resume/session.jsonl,readonly');
         args.push(this.image);
         await this.serial;
         if (record.cancelReason) { await this._finish(record, 'failed', record.cancelReason); return; }
@@ -728,7 +780,7 @@ export class LocalRunner {
       if (recovering) record.previousOutputUnknown = true;
       let reason;
       if (!recovering || container.state.Running) {
-        const remaining = Date.parse(record.startedAt) + this.deadlineSeconds * 1000 - Date.now();
+        const remaining = (record.deadlineAt ?? Date.parse(record.startedAt) + this.deadlineSeconds * 1000) - Date.now();
         try {
           if (remaining <= 0) throw fault('timed_out');
           const args = recovering ? ['attach', '--no-stdin', '--sig-proxy=false', container.id] : ['start', '--attach', container.id];
@@ -758,7 +810,8 @@ export class LocalRunner {
         await this._finish(record, 'ambiguous', 'launch_uncertain', container);
       } else {
         await this._finish(record, reason === 'attachment_lost' ? 'ambiguous' : !reason && container.state.ExitCode === 0 ? 'succeeded' : 'failed',
-          reason || (container.state.ExitCode === 0 ? 'exit_zero' : 'nonzero_exit'), container);
+          reason || (record.checkpoint && container.state.ExitCode === 75 ? 'checkpointed'
+            : container.state.ExitCode === 0 ? 'exit_zero' : 'nonzero_exit'), container);
       }
     } catch (e) {
       if (logger) await logger.close().catch(() => {});
@@ -787,7 +840,31 @@ export class LocalRunner {
     this.closing = true;
     await this.serial;
     if (this.initialization) await this.initialization.catch(() => {});
-    for (const worker of this.workers.values()) worker.controller.abort();
+    await Promise.all([...this.workers].map(async ([name, worker]) => {
+      const record = this.records.get(name);
+      if (record.collecting && record.status === 'running' && !record.cancelReason && this.verifyHead) {
+        const tmp = path.join(this.realRoot, 'tmp', name);
+        try {
+          const active = path.join(tmp, 'review.active');
+          const stat = await fs.lstat(active);
+          if (stat.isFile() && stat.size <= 6 && await fs.realpath(active) === active) {
+            const stem = await fs.readFile(active, 'utf8');
+            if (['result','retry'].includes(stem)) {
+              await this._exclusive(async () => {
+                if (record.status !== 'running' || record.cancelReason) return;
+                await this._save({ ...record, checkpoint: stem });
+                record.checkpoint = stem;
+                await this._atomic(path.join(tmp, 'review.stop'), stem);
+              });
+              let timer;
+              try { await Promise.race([worker.done, new Promise(resolve => { timer = setTimeout(resolve, 22000); })]); }
+              finally { clearTimeout(timer); }
+            }
+          }
+        } catch (error) { if (error.code !== 'ENOENT') this.fatal = error; }
+      }
+      worker.controller.abort();
+    }));
     await Promise.all([...this.workers.values()].map(w => w.done));
     await this._releaseLock();
     this.ready = false;
