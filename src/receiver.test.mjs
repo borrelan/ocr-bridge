@@ -874,6 +874,7 @@ test('Docker jobs queued before rollout launch under current review policy witho
     OCR_RUNNER: 'docker', OCR_DATA_ROOT: dir, OCR_SETUP_MODE: 'true', OCR_JOB_IMAGE: 'sha256:' + 'a'.repeat(64),
     OCR_ANALYSIS_IMAGE: 'sha256:' + 'b'.repeat(64), OCR_DOCKER: '/usr/bin/docker',
     OCR_LLM_TOKEN_PATH: path.join(dir, 'key'), OCR_LLM_MODEL: 'combo/code-review',
+    OCR_LLM_TIMEOUT: '900', OCR_LLM_EXTRA_BODY: '',
     OCR_LLM_URL: 'https://route.invalid/v1', OCR_CONCURRENCY: '2', OCR_REVIEW_DEPTH: 'quick',
     GITEA_API_URL: 'http://127.0.0.1:' + server.address().port, GITEA_TOKEN: 'fixture', GITEA_BOT_LOGIN: 'bot',
   };
@@ -894,12 +895,15 @@ test('Docker jobs queued before rollout launch under current review policy witho
   assert.equal(runner.maxRunning, 1);
   const job = buildJob({ repo: 'o/r', pr: 1, base: 'main', head: 'a'.repeat(40), provider: 'gitea',
     manual: true, instruction: 'deep check callers', cfg: { ...config(), llmModel: 'retired', concurrency: '8' } });
-  job.env = job.env.filter(e => e.name !== 'OCR_REVIEW_DEPTH');
+  job.env = job.env.filter(e => !['OCR_REVIEW_DEPTH', 'OCR_LLM_TIMEOUT'].includes(e.name));
+  job.env.push({ name: 'OCR_LLM_EXTRA_BODY', value: JSON.stringify({ reasoning_effort: 'high' }) });
   const before = structuredClone(job);
   const launch = await runner.resolveEnv(job);
   assert.deepEqual(job, before);
   assert.equal(launch.OCR_LLM_MODEL, 'combo/code-review');
   assert.equal(launch.OCR_REVIEW_DEPTH, 'quick');
   assert.equal(launch.OCR_CONCURRENCY, '2');
+  assert.equal(launch.OCR_LLM_TIMEOUT, '900');
+  assert.equal(launch.OCR_LLM_EXTRA_BODY, '');
   assert.equal(launch.OCR_INSTRUCTION, undefined);
 });

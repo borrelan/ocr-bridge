@@ -796,6 +796,8 @@ async function resolveJobEnv(job) {
     if (!llmToken) throw new Error('Empty inference credential');
     Object.assign(env, reviewRuntime(cfg), {
       OCR_LLM_TOKEN: llmToken,
+      OCR_LLM_TIMEOUT: process.env.OCR_LLM_TIMEOUT || '',
+      OCR_LLM_EXTRA_BODY: cfg.extraBody || '',
       OCR_LLM_FALLBACK_MODEL: cfg.fallbackModel || '',
       OCR_REVIEW_DEPTH: process.env.OCR_REVIEW_DEPTH || 'deep',
     });
