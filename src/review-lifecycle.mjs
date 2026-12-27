@@ -11,7 +11,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 /** @typedef {{id:number,nodeId?:string,url?:string,head?:string,path?:string,line?:number}} CommentReceipt */
 /** @typedef {{id:string,key:string,finding:NativeFinding,state:'open'|'resolved',firstSeen:string|null,
  * lastSeen:string|null,resolvedAt:string|null,reopened:number,lastRun:string,change:Change,
- * delivery:Delivery,comment:CommentReceipt|null}} LifecycleItem */
+ * assessmentKey?:string|null,delivery:Delivery,comment:CommentReceipt|null}} LifecycleItem */
 /** @typedef {{id:string,head:string,base:string,startedAt:number,policySha:string|null}} LifecycleRun */
 /** @typedef {{schema:'ocr.finding-lifecycle/v1',repo:string,pr:number,phase:'publishing'|'published',
  * run:LifecycleRun,items:LifecycleItem[]}} LifecycleLedger */
@@ -113,7 +113,8 @@ function validateLedger(ledger) {
   const ids = new Set(), comments = new Set();
   for (const item of ledger.items) {
     requireValue(keys(item, ['id', 'key', 'finding', 'state', 'firstSeen', 'lastSeen', 'resolvedAt',
-      'reopened', 'lastRun', 'change', 'delivery', 'comment'])
+      'reopened', 'lastRun', 'change', 'delivery', 'comment'], ['assessmentKey'])
+      && (!Object.hasOwn(item, 'assessmentKey') || item.assessmentKey === null || validHash(item.assessmentKey))
       && validHash(item.id) && validHash(item.key) && findingValid(item.finding)
       && item.key.toLowerCase() === rootKey(item.finding)
       && ['open', 'resolved'].includes(item.state)
@@ -280,6 +281,17 @@ export function planLifecycle(input) {
         warnings.push({ code: warningCode, message: WARNING_MESSAGES[warningCode] });
       }
     };
+    // Interleaved depths can have different policy and base identities. Preserve
+    // the last actual assessment even across runs that never touched its path.
+    const keyFor = run => run.policySha && hash(JSON.stringify([run.base.toLowerCase(), run.policySha.toLowerCase()]));
+    const assessmentKey = keyFor(context);
+    for (const item of ledger.items) {
+      if (item.lastRun === previous.run.id) {
+        const priorKey = keyFor(previous.run);
+        if (!Object.hasOwn(item, 'assessmentKey')) item.assessmentKey = priorKey;
+        else if (item.assessmentKey !== priorKey) item.assessmentKey = null;
+      }
+    }
     const legacy = importLegacy(ledger, legacyComments, context, warn);
     const byId = new Map(ledger.items.map(item => [item.id.toLowerCase(), item]));
     const blocked = new Set(), claims = new Map();
@@ -345,6 +357,7 @@ export function planLifecycle(input) {
         else item.change = JSON.stringify(item.finding) === input.signature ? 'open' : 'updated';
       }
       item.finding = structuredClone(input.finding); item.key = input.key;
+      item.assessmentKey = assessmentKey;
       item.state = 'open'; item.resolvedAt = null; item.lastSeen = context.head; item.lastRun = context.runId;
       observed.add(item.id);
       observations.set(item.id, { id: item.id, finding: structuredClone(input.finding), change: item.change });
@@ -355,12 +368,10 @@ export function planLifecycle(input) {
       .map(item => evidenceKey(item.finding)).filter(Boolean));
     if (inputs.some(input => !input.hasReference && unobservedEvidence.has(evidenceKey(input.finding)))) warn('ambiguous_match');
     const assessed = new Set(coveredPaths);
-    const canResolve = allowResolution && previous && sameSha(previous.run.base, context.base)
-      && previous.run.policySha !== null && context.policySha !== null
-      && sameSha(previous.run.policySha, context.policySha) && !unsafeReferences;
+    const canResolve = allowResolution && previous && assessmentKey && !unsafeReferences;
     for (const item of ledger.items) {
       if (observed.has(item.id) || item.lastRun === context.runId) continue;
-      if (canResolve && item.state === 'open' && assessed.has(item.finding.path)) {
+      if (canResolve && item.assessmentKey === assessmentKey && item.state === 'open' && assessed.has(item.finding.path)) {
         item.state = 'resolved'; item.resolvedAt = context.head; item.change = 'resolved'; item.lastRun = context.runId;
       } else item.change = 'not-rechecked';
     }

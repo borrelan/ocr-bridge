@@ -362,3 +362,13 @@ test('allowlisted projection retains native evidence while removing private extr
   assert.throws(() => planLifecycle(null), finite('invalid_lifecycle_input'));
   assert.throws(() => plan(null, [{ get path() { throw new Error('PRIVATE provider stack'); } }]), finite('invalid_lifecycle_input'));
 });
+
+test('cross-depth updates compare each finding to its own last assessment', () => {
+  const deep = context(1,{policySha:sha('deep')});
+  const d = plan(null,[finding()],deep).ledger;
+  const quick = plan(d,[],context(2)).ledger;
+  const again = plan(quick,[],context(3)).ledger;
+  assert.equal(again.items[0].state,'open');
+  const followup = plan(again,[],context(4,{policySha:deep.policySha})).ledger;
+  assert.equal(followup.items[0].state,'resolved');
+});

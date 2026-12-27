@@ -60,7 +60,7 @@ function references(source) {
   return { names, declarations, imports };
 }
 
-export async function quickScope(base, previous, head) {
+export async function updateScope(base, previous, head) {
   const delta = await changedSources(previous, head);
   if (!delta.size) return { mode: 'full' };
   const current = await changedSources(base, head);

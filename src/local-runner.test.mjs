@@ -1266,3 +1266,23 @@ test('only manual deep at the same PR revision gets the private read-only questi
   await fs.symlink('/etc/passwd', file);
   await assert.rejects(runner._questionFile(input, cacheKey), { code: 'invalid_question_file' });
 });
+
+test('only successful jobs invoke receiver-side synchronization after durable cleanup', async t => {
+  const f = await fixture(t);
+  const seen = [];
+  const runner = f.make({ onSuccess: async (request, startedAt) => {
+    const saved = await f.read(request.name);
+    seen.push([request.name, startedAt === Date.parse(saved.startedAt), saved.status, saved.cleanupPending]);
+    throw new Error('permission denied');
+  } });
+  await runner.init();
+  await runner.enqueue(job('sync-eligible'));
+  await until(() => seen.length === 1 && !runner.workers.size);
+  assert.deepEqual(seen, [['sync-eligible',true,'succeeded',false]]);
+  assert.equal((await f.read('sync-eligible')).status,'succeeded');
+  const bad = job('sync-ineligible',{head:'b'.repeat(40)});
+  bad.env.push({name:'FAKE_START_FAIL',value:'1'});
+  await runner.enqueue(bad);
+  assert.notEqual((await settled(f,bad.name)).status,'succeeded');
+  assert.equal(seen.length,1);
+});

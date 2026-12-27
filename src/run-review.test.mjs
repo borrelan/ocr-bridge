@@ -1030,8 +1030,8 @@ test('quick push reassesses changed code and direct callers but skips unrelated 
 test('quick impact selection protects path identity, imports, reverse calls and reverted files', async t => {
   const f = await cacheFixture(t);
   const check = async (previous, head) => {
-    const source = "import { quickScope } from " + JSON.stringify(new URL('./review-context.mjs', import.meta.url).href)
-      + ";console.log(JSON.stringify(await quickScope(...process.argv.slice(1))))";
+    const source = "import { updateScope } from " + JSON.stringify(new URL('./review-context.mjs', import.meta.url).href)
+      + ";console.log(JSON.stringify(await updateScope(...process.argv.slice(1))))";
     return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', source, f.base, previous, head],
       { cwd: f.work, encoding: 'utf8' }));
   };
@@ -1045,4 +1045,28 @@ test('quick impact selection protects path identity, imports, reverse calls and 
   git(f.work, 'rm', 'src/price.js');
   git(f.work, 'commit', '-qm', 'revert addition');
   assert.deepEqual(await check(head,git(f.work,'rev-parse','HEAD')), { mode: 'delta' });
+});
+
+test('manual deep reuses only its compatible deep checkpoint and retains analysis', async t => {
+  const f = await cacheFixture(t);
+  const previous = commit(f.work,'src/b.rs','fn unrelated() {}\n','first deep');
+  const head = commit(f.work,'src/a.rs','fn first() { panic!() }\n','update');
+  f.publish({ 'refs/pull/7/head': head });
+  const env = { HEAD_SHA: head, CHECKPOINT_SHA: previous, CHECKPOINT_BASE_SHA: f.base,
+    OCR_REVIEW_DEPTH:'quick', OCR_MANUAL_REVIEW:'true', OCR_INSTRUCTION:'deep', OCR_ANALYSIS:'true' };
+  const policy = checkpointPolicy('',{ ...env, OCR_REVIEW_DEPTH:'deep', OCR_LLM_MODEL:'m', OCR_REPORT_STYLE:'native' }).policy;
+  const run = (name, extra={}) => {
+    reset(f.root);
+    const args = f.env(name, { ...env, CHECKPOINT_POLICY_SHA:policy, ...extra });
+    const result = f.run(args);
+    assert.equal(result.status,0,result.stderr);
+    return result;
+  };
+  const update = run('deep-update');
+  assert.match(update.reviews[0],/--analysis/);
+  assert.doesNotMatch(update.reviews[0],/--quick/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root,'deep-update-tmp/rule.json'))).exclude,['src/b.rs']);
+  assert.equal(run('deep-duplicate',{CHECKPOINT_SHA:head}).reviews.length,0);
+  assert.equal(run('new-guidance',{OCR_INSTRUCTION:'deep check callers'}).reviews.length,1);
+  assert.equal(run('wrong-policy',{CHECKPOINT_SHA:head,CHECKPOINT_POLICY_SHA:'c'.repeat(64)}).reviews.length,1);
 });

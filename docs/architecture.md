@@ -158,9 +158,9 @@ Mirrors PR-Agent so both can be compared:
 - **Checkpoints.** A fully covered run records
   `<!-- ocr-checkpoint: <head> base=<sha> policy=<digest> -->` in the summary; the next push
   requires compatible policy, identical base and strict ancestry. Automatic quick
-  reviews use the push delta or scope the full PR diff to changed and related
-  files. Only fully assessed paths can resolve prior findings. Deep reviews
-  require all prior paths in the delta to narrow. An applicable full-only
+  and explicit deep reviews use the push delta or scope the full PR diff to changed and related
+  files. Only fully assessed paths can resolve prior findings. The sticky stores independent quick
+  and deep markers. A deep request requires matching guidance and depth. An applicable full-only
   evidence bundle requires the full range. An incomplete review keeps the
   previous owned checkpoint without advancing it.
 - **Docker supersession.** Verify the current provider head before admission
@@ -177,8 +177,8 @@ Mirrors PR-Agent so both can be compared:
   Important finding that quotes no code is posted as a nit
   (`OCR_DEMOTE_UNQUOTED_IMPORTANT`). See the README.
 - **Outdated threads (GitHub).** `OCR_RESOLVE_OUTDATED=true` resolves the
-  bot's own outdated threads that no current finding covers; `report` only
-  logs them.
+  bot's own eligible threads. Single-worker Docker uses the published ledger
+  after success and a separate receiver credential. `report` previews only.
 - **Summary.** One sticky comment with `<!-- ocr-summary -->`, updated in place;
   findings that cannot be anchored inline are listed there, and so are the
   files a partial run did not review (`manifest.coverage.failed`, with the

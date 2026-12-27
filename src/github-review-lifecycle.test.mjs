@@ -374,3 +374,25 @@ test('scoped push resolves only a fully reassessed file and preserves the other 
   assert.equal(state.comments.length, 2);
   assert.match(state.reports[0].body, /1 unchanged path/);
 });
+
+test('quick and deep retain independent checkpoints through intervening and partial reviews', async t => {
+  const {state, publish} = await scenario(t);
+  const checkpoint = depth => parseCheckpoint(state.reports[0].body, depth);
+  const deep = { OCR_REVIEW_DEPTH: 'deep', OCR_CHECKPOINT_POLICY_SHA: digest('deep') };
+  const quick = { OCR_REVIEW_DEPTH: 'quick', OCR_CHECKPOINT_POLICY_SHA: digest('quick') };
+  await publish([A], { env: deep });
+  const first = checkpoint('deep');
+  assert.equal(first.policy, digest('deep'));
+  assert.equal(checkpoint('quick'), null);
+  await publish([B], { sequence: 2, env: quick, policy: digest('quick-rules') });
+  assert.equal(checkpoint('quick').head, '2'.repeat(40));
+  assert.deepEqual(checkpoint('deep'), first);
+  await publish([], { sequence: 3, env: deep, failed: [A.path] });
+  assert.deepEqual(checkpoint('deep'), first);
+  await publish([], { sequence: 4, mode: 'scoped', paths: [A.path],
+    env: { ...deep, OCR_FULL_FROM_SHA: BASE, OCR_SCOPED_PATHS: '1' } });
+  assert.equal(checkpoint('deep').head, '4'.repeat(40));
+  assert.equal(checkpoint('quick').head, '2'.repeat(40));
+  assert.equal(stateOf(state).items.find(i => i.finding.path === A.path).state,'resolved');
+  assert.equal(stateOf(state).items.find(i => i.finding.path === B.path).state,'open');
+});

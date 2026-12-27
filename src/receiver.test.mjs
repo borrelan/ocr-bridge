@@ -168,6 +168,8 @@ test('checkpoint discovery admits only owned App summaries and requires complete
     if (mode === 'forged') return res.end(JSON.stringify([human, foreign]));
     if (mode === 'multiple') return res.end(JSON.stringify([owned, { ...owned, body: body.replace(head, 'c'.repeat(40)) }]));
     if (mode === 'missing') return res.end(JSON.stringify([owned, { ...owned, body: '<!-- ocr-summary -->' }]));
+    if (mode === 'depths') return res.end(JSON.stringify([{ ...owned, body: body + '\n<!-- ocr-deep-checkpoint: ' +
+      'e'.repeat(40) + ' base=' + base + ' policy=' + 'd'.repeat(64) + ' -->' }]));
     if (mode === 'bound') return res.end(JSON.stringify([{ ...owned, body: body.replace(base, base + ' policy=' + 'd'.repeat(64)) }]));
     if (page === 1) return res.end(JSON.stringify(Array.from({ length: 100 }, () => human)));
     if (mode === 'broken') { res.statusCode = 503; return res.end('{}'); }
@@ -309,7 +311,8 @@ test('private refresh authenticates the launch capability and mints only reposit
   assert.deepEqual(await result.json(), { token: fresh });
   assert.deepEqual(requests.map(request => request.path), ['/repos/o/r/installation', '/app/installations/1/access_tokens']);
   assert.equal(requests[1].method, 'POST'); assert.equal(requests[1].type, 'application/json');
-  assert.deepEqual(JSON.parse(requests[1].body), { repositories: ['r'] });
+  assert.deepEqual(JSON.parse(requests[1].body), { repositories: ['r'],
+    permissions: { contents: 'read', issues: 'write', pull_requests: 'write' } });
   process.env.OCR_ALLOWED_OWNERS = 'elsewhere'; process.env.OCR_ALLOWED_REPOSITORIES = 'O/R';
   assert.equal((await send()).status, 200, 'the same explicit repository allowlist admits refresh');
   const dockerName = await send(JSON.stringify({ job: 'OCR-Active-' }));
@@ -933,4 +936,66 @@ test('receiver image context includes both runner import chains', async t => {
   }
   await import(path.join(app, 'receiver.mjs'));
   await import(path.join(app, 'local-runner.mjs'));
+});
+
+test('receiver synchronizes only the completed published generation with a separate scoped installation token', async t => {
+  const { syncPublishedThreads } = await import('./receiver.mjs');
+  const { planLifecycle, encodeLifecycle } = await import('./review-lifecycle.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-threads-'));
+  const pem = path.join(dir, 'key.pem');
+  fs.writeFileSync(pem, crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey
+    .export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  const saved = process.env;
+  process.env = { ...saved, GITHUB_APP_ID: '1', GITHUB_APP_PRIVATE_KEY_PATH: pem, OCR_ALLOWED_OWNERS: 'o',
+    OCR_SETUP_MODE: 'false', GITHUB_WEBHOOK_SECRET: 'secret', OCR_RESOLVE_OUTDATED: 'true', OCR_REVIEW_DEPTH: 'quick' };
+  resetSecrets();
+  t.after(() => { process.env = saved; resetSecrets(); fs.rmSync(dir, { recursive: true }); });
+  const context = { repo: 'o/r', pr: 1, head: 'a'.repeat(40), base: 'c'.repeat(40), startedAt: 1, runId: 'one', policySha: 'd'.repeat(64) };
+  const inputs = { context, coveredPaths: ['a.js'], allowResolution: true };
+  const previous = planLifecycle({ ...inputs, findings: [{ path: 'a.js', start_line: 2, end_line: 2,
+    severity: 'high', category: 'bug', existing_code: 'x()', content: 'bad call' }] }).ledger;
+  Object.assign(previous.items[0], { comment: { id: 77 }, delivery: 'confirmed' });
+  const head = 'b'.repeat(40);
+  const { ledger } = planLifecycle({ ...inputs, previous, findings: [], context: { ...context, head, startedAt: 2, runId: 'two' } });
+  const job = { repo: context.repo, pr: 1, head, env: [{ name: 'GIT_PROVIDER', value: 'github' }] };
+  let complete = false, writes = 0, minted = 0, grant = 'read', denied = true;
+  t.mock.method(globalThis, 'fetch', async (url, request) => {
+    if (url.endsWith('/installation')) return Response.json({ id: 1, permissions: { contents: grant } });
+    if (url.endsWith('/access_tokens')) {
+      const { repositories, permissions } = JSON.parse(request.body);
+      assert.deepEqual(repositories, ['r']);
+      if (permissions.contents === 'write') { minted++; assert.equal(permissions.issues, 'read'); }
+      return Response.json({ token: permissions.contents });
+    }
+    if (url.includes('/issues/1/comments')) {
+      assert.equal(request.headers.Authorization, 'Bearer read');
+      const marker = complete ? '<!-- ocr-checkpoint: ' + head + ' base=' + context.base + ' policy=' + context.policySha + ' -->' : '';
+      return Response.json([{ id: 4, user: { type: 'Bot', login: 'bot[bot]' }, performed_via_github_app: { id: 1 },
+        body: '<!-- ocr-summary -->\n' + marker + '\n' + encodeLifecycle(ledger) }]);
+    }
+    assert.equal(request.headers.Authorization, 'Bearer write');
+    const { query, variables } = JSON.parse(request.body);
+    if (query.startsWith('mutation')) {
+      assert.equal(variables.id, 'ours');
+      if (denied) return Response.json({ errors: [{ type: 'FORBIDDEN' }] });
+      writes++;
+      return Response.json({ data: { resolveReviewThread: { thread: { isResolved: true } } } });
+    }
+    const comments = { nodes: [{ databaseId: 77, author: { login: 'bot', __typename: 'Bot' } }], pageInfo: { hasNextPage: false } };
+    const nodes = [{ id: 'ours', isResolved: false, viewerCanResolve: false, comments }];
+    return Response.json({ data: { repository: { pullRequest: { headRefOid: head, reviewThreads: { nodes, pageInfo: { hasNextPage: false } } } } } });
+  });
+  await syncPublishedThreads(job, 2);
+  complete = true;
+  await syncPublishedThreads(job, 1);
+  await assert.rejects(syncPublishedThreads(job, 2), /Contents write/);
+  assert.equal(minted, 0);
+  grant = 'write';
+  await assert.rejects(syncPublishedThreads(job, 2), /API request failed/);
+  assert.equal(writes, 0);
+  denied = false;
+  job.env.push({ name: 'OCR_MANUAL_REVIEW', value: 'true' });
+  assert.equal((await syncPublishedThreads(job, 2)).resolved, 1);
+  assert.equal(minted, 2);
+  assert.equal(writes, 1);
 });

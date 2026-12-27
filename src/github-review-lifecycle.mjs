@@ -35,9 +35,9 @@ export function lifecycleContext(data, env = process.env) {
     assessed: Boolean(input && data.manifest?.schema_version === 'ocr.run-manifest/v1') };
 }
 
-export async function discoverHistory(api, token, repo, pr) {
+export async function discoverHistory(api, token, repo, pr, ownership = process.env) {
   const all = await githubComments(api, token, `/repos/${repo}/issues/${pr}/comments`);
-  const reports = all.filter(c => ownedGithubComment(c)
+  const reports = all.filter(c => ownedGithubComment(c, ownership)
     && String(c.body || '').split(/\r?\n/).includes(SUMMARY));
   // Validate every owned candidate, including malformed or future metadata;
   // an older legacy summary must not hide a damaged authoritative ledger.
@@ -158,7 +158,7 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
     const body = format.summary({ data, admitted: findings.admitted, posted, total: findings.admitted.length,
       suppressed, excluded: findings.excluded, duplicates: findings.duplicates, failed,
       deferred: findings.deferred, checkpoint: final && !failed.length && !warnings.length ? checkpoint : null,
-      retainedCheckpoint: priorCheckpoint,
+      retainedCheckpoint: priorCheckpoint, retainedDeepCheckpoint: parseCheckpoint(history.sticky?.body, 'deep'),
       round, nitsSummaryOnly, context: format.context, publicationWarnings: operational, style })
       + cumulative() + '\n\n' + encodeLifecycle(ledger);
     if (body.length > 65536) throw fault('report_exceeds_github_limit');

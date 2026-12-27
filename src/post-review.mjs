@@ -32,8 +32,8 @@ const DEFAULT_API = 'https://api.github.com';
 export const MARKER = '<!-- ocr-summary -->';
 // Machine-readable cross-push checkpoint embedded in the sticky summary.
 export const CHECKPOINT_PREFIX = '<!-- ocr-checkpoint:';
-const checkpointLine = ({ head, base, policy }) =>
-  `${CHECKPOINT_PREFIX} ${head} base=${base}${policy ? ' policy=' + policy : ''} -->`;
+const checkpointLine = ({ head, base, policy }, deep = false) =>
+  `${deep ? '<!-- ocr-deep-checkpoint:' : CHECKPOINT_PREFIX} ${head} base=${base}${policy ? ' policy=' + policy : ''} -->`;
 const CHECKPOINT_LINE_RE = /^<!--\s*ocr-checkpoint:[^>]*-->\s*$/gm;
 // How many reviews of this PR actually ran the model. Round 1 may post nits
 // inline; later rounds keep them in the summary (OCR_NITS_FIRST_ROUND_ONLY).
@@ -314,7 +314,7 @@ const identityLines = (context) => {
 
 export const buildSummary = ({
   data, posted = 0, total, admitted, suppressed = 0, excluded = 0, duplicates = 0,
-  failed = [], deferred = [], checkpoint, retainedCheckpoint, round = 0, nitsSummaryOnly = false,
+  failed = [], deferred = [], checkpoint, retainedCheckpoint, retainedDeepCheckpoint, round = 0, nitsSummaryOnly = false,
   context = {}, publicationWarnings = [],
   style = 'native',
 }) => {
@@ -415,11 +415,12 @@ export const buildSummary = ({
     lines.push('</details>');
   }
   if (Number.isSafeInteger(round) && round > 0) lines.push('', `<!-- ocr-round: ${round} -->`);
-  const completedCheckpoint = status === 'Complete' && validSha(checkpoint?.head) && validSha(checkpoint?.base)
-    ? checkpoint : retainedCheckpoint;
-  if (validSha(completedCheckpoint?.head) && validSha(completedCheckpoint?.base)) {
-    lines.push('', checkpointLine(completedCheckpoint));
-  }
+  const deep = context.OCR_REVIEW_DEPTH === 'deep';
+  const completed = status === 'Complete' && validSha(checkpoint?.head) && validSha(checkpoint?.base);
+  const quickMarker = completed && !deep ? checkpoint : retainedCheckpoint;
+  const deepMarker = completed && deep ? checkpoint : retainedDeepCheckpoint;
+  if (validSha(quickMarker?.head) && validSha(quickMarker?.base)) lines.push('', checkpointLine(quickMarker));
+  if (validSha(deepMarker?.head) && validSha(deepMarker?.base)) lines.push('', checkpointLine(deepMarker, true));
   return lines.join('\n');
 };
 
@@ -427,13 +428,13 @@ export const buildSummary = ({
 // (run-review.sh compared the exact change records): move the
 // checkpoint to the new head/base and say why no review ran. Everything else in
 // the summary, including the round marker, is kept.
-export const carryForwardSummary = (body, { head, base, previousHead, policy, fromRef, style = 'native' }) => {
+export const carryForwardSummary = (body, { head, base, previousHead, policy, fromRef, deep = false, style = 'native' }) => {
   if (!validSha(head) || !validSha(base)) throw new Error('carry-forward: invalid commit identity');
   const short = (sha) => safeInline(String(sha || '').slice(0, 7));
   const note = `${CARRIED_MARKER} _Rebased, patch unchanged; previous review carried forward_`
     + ` (\`${short(previousHead)}\` → \`${short(head)}\`, base \`${short(base)}\`).`;
   const lines = String(body || '')
-    .replace(CHECKPOINT_LINE_RE, '')
+    .replace(deep ? /^<!--\s*ocr-deep-checkpoint:[^>]*-->\s*$/gm : CHECKPOINT_LINE_RE, '')
     .replace(CARRIED_LINE_RE, '')
     .replace(/^(?:Reviewed head:|Requested head:|Range:|Status:).*\n?/gm, '')
     .replace(/\n{3,}/g, '\n\n')
@@ -444,7 +445,7 @@ export const carryForwardSummary = (body, { head, base, previousHead, policy, fr
     ...(style === 'extended' ? ['', ...identityLines({ OCR_REVIEWED_HEAD: head,
       OCR_BASE_SHA: base, HEAD_SHA: head, OCR_FROM_REF: fromRef, OCR_REVIEW_MODE: 'carried' }),
     '', 'Status: **Carried**'] : []));
-  return `${lines.join('\n').replace(/\n{3,}/g, '\n\n')}\n\n${checkpointLine({ head, base, policy })}`;
+  return `${lines.join('\n').replace(/\n{3,}/g, '\n\n')}\n\n${checkpointLine({ head, base, policy }, deep)}`;
 };
 
 // The launch token is a job-bound capability for the receiver, even after its
@@ -613,12 +614,13 @@ async function carryForward({ api, provider, token, repo, pr, style }) {
   if (provider === 'github' && readLifecycle(sticky.body, { repo, pr: Number(pr) })) {
     throw new Error('Lifecycle findings require a current guarded assessment; reviewing instead.');
   }
-  const prior = parseCheckpoint(sticky.body);
+  const deep = process.env.OCR_REVIEW_DEPTH === 'deep';
+  const prior = parseCheckpoint(sticky.body, deep ? 'deep' : 'quick');
   const policy = process.env.OCR_CHECKPOINT_POLICY_SHA;
   if (!policy || prior?.policy !== policy || prior.head !== previousHead || prior.base !== process.env.CHECKPOINT_BASE_SHA) {
     throw new Error('Checkpoint changed or policy unverified; reviewing instead.');
   }
-  const body = carryForwardSummary(sticky.body, { head, base, previousHead, policy,
+  const body = carryForwardSummary(sticky.body, { head, base, previousHead, policy, deep,
     fromRef: process.env.OCR_FROM_REF, style });
   await writeSticky(api, provider, token, repo, pr, sticky, body);
   await sendReport({ repo, pr: Number(pr), status: 'carried', tokens: 0, findings: 0, posted: 0 });
@@ -845,7 +847,7 @@ export async function main() {
 
   const summaryBody = buildSummary({
     data, posted, total: admitted.length, admitted, suppressed, excluded, duplicates,
-    failed, deferred, checkpoint, retainedCheckpoint, round, nitsSummaryOnly, context: process.env, publicationWarnings, style,
+    failed, deferred, checkpoint, retainedCheckpoint, retainedDeepCheckpoint: parseCheckpoint(current?.body, 'deep'), round, nitsSummaryOnly, context: process.env, publicationWarnings, style,
   });
   const written = await writeSticky(api, provider, token, repo, pr, current, summaryBody);
   sticky = current || written;
@@ -865,7 +867,7 @@ export async function main() {
       pr,
       findings: toInlineComments([...selected, ...deferred], { provider, style }),
       botLogin,
-      mode: process.env.OCR_RESOLVE_OUTDATED || 'false',
+      mode: process.env.OCR_REVIEW_DEPTH === 'quick' ? 'false' : process.env.OCR_RESOLVE_OUTDATED || 'false',
     });
   } catch (error) {
     if (error.code === 'credential_refresh_failed') throw error;

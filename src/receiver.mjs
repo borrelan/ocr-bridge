@@ -16,6 +16,8 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { KubernetesRunner, buildKubernetesJob, kubernetesJobName } from './kubernetes-runner.mjs';
 import { ownedGithubComment, parseCheckpoint } from './comment-identity.mjs';
+import { discoverHistory } from './github-review-lifecycle.mjs';
+import { resolveOutdated } from './review-threads.mjs';
 import { providerPullRequestState } from './review-api.mjs';
 
 const DEFAULT_COMMANDS = ['/review', '/ocr', '/open-code-review'];
@@ -203,14 +205,17 @@ const gh = async (base, path, token, opts = {}) => {
   return res.status === 204 ? null : res.json();
 };
 
-export async function installationToken(repo, cfg = config()) {
+export async function installationToken(repo, cfg = config(), threads = false) {
   if (!validRepository(repo)) throw new Error('Invalid review repository');
   const jwt = appJwt(cfg.appId);
   const installation = await gh(cfg.gh, `/repos/${repo}/installation`, jwt, { signal: AbortSignal.timeout(10000) });
   if (!Number.isSafeInteger(installation?.id) || installation.id < 1) throw new Error('Invalid installation response');
+  if (threads && installation.permissions?.contents !== 'write') throw new Error('GitHub Contents write permission missing');
   const result = await gh(cfg.gh, `/app/installations/${installation.id}/access_tokens`, jwt, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ repositories: [repo.split('/')[1]] }), signal: AbortSignal.timeout(10000),
+    body: JSON.stringify({ repositories: [repo.split('/')[1]], permissions: threads
+      ? { contents: 'write', pull_requests: 'write', issues: 'read' }
+      : { contents: 'read', pull_requests: 'write', issues: 'write' } }), signal: AbortSignal.timeout(10000),
   });
   if (typeof result?.token !== 'string' || !result.token || result.token.length > 16384 || /[\s\x00-\x1f\x7f]/.test(result.token)) {
     throw new Error('Invalid installation credential');
@@ -485,7 +490,7 @@ export { CHECKPOINT_RE, parseCheckpoint } from './comment-identity.mjs';
 
 // Previous checkpoint for a PR, if the bot has posted one. Fail-closed: any
 // error means the job falls back to the full merge-base range.
-export async function lastCheckpoint(cfg, provider, token, repo, pr) {
+export async function lastCheckpoint(cfg, provider, token, repo, pr, depth = 'quick') {
   try {
     let checkpoint = null;
     for (let page = 1; page <= 1000; page += 1) {
@@ -500,7 +505,11 @@ export async function lastCheckpoint(cfg, provider, token, repo, pr) {
         if (owned && String(comment.body || '').split(/\r?\n/).includes('<!-- ocr-summary -->')) {
           // Never let pagination order decide which report authorizes reuse.
           if (checkpoint) return null;
-          checkpoint = parseCheckpoint(comment.body);
+          checkpoint = parseCheckpoint(comment.body, depth);
+          // Before depth-specific markers, a single policy-bound slot served both.
+          // Never fall back across a malformed or ambiguous deep marker.
+          if (!checkpoint && depth === 'deep' && !comment.body.includes('<!-- ocr-deep-checkpoint:'))
+            checkpoint = parseCheckpoint(comment.body);
           if (!checkpoint) return null;
         }
       }
@@ -780,6 +789,13 @@ export function createServer({ runner, setupMode = false } = {}) {
   });
 }
 
+function checkpointDepth(job) {
+  const manual = job.env.some(item => item.name === 'OCR_MANUAL_REVIEW' && item.value === 'true');
+  const deep = manual && /^deep(\s|$)/.test(job.env.find(item => item.name === 'OCR_INSTRUCTION')?.value || '');
+  if (manual) return deep ? 'deep' : null;
+  return process.env.OCR_REVIEW_DEPTH || 'deep';
+}
+
 async function resolveJobEnv(job) {
   const cfg = config();
   const provider = job.env.find((item) => item.name === 'GIT_PROVIDER')?.value;
@@ -803,10 +819,13 @@ async function resolveJobEnv(job) {
       OCR_LLM_EXTRA_BODY: cfg.extraBody || '',
       OCR_LLM_FALLBACK_MODEL: cfg.fallbackModel || '',
       OCR_REVIEW_DEPTH: process.env.OCR_REVIEW_DEPTH || 'deep',
+      // Installation write access never enters Git checkout or the model worker.
+      OCR_RESOLVE_OUTDATED: process.env.OCR_RESOLVE_OUTDATED === 'true' ? 'off' : process.env.OCR_RESOLVE_OUTDATED || 'off',
     });
   }
-  if (cfg.checkpoint && !job.env.some((item) => item.name === 'OCR_MANUAL_REVIEW')) {
-    const checkpoint = await lastCheckpoint(cfg, provider, token, job.repo, job.pr);
+  const depth = checkpointDepth(job);
+  if (cfg.checkpoint && depth) {
+    const checkpoint = await lastCheckpoint(cfg, provider, token, job.repo, job.pr, depth);
     if (checkpoint) {
       env.CHECKPOINT_SHA = checkpoint.head;
       env.CHECKPOINT_BASE_SHA = checkpoint.base;
@@ -814,6 +833,33 @@ async function resolveJobEnv(job) {
     }
   }
   return env;
+}
+
+// Only the trusted receiver can mint this token. Re-read the App-owned
+// ledger, never accept thread IDs, repository or verdicts from a callback.
+export async function syncPublishedThreads(job, startedAt, cfg = config()) {
+  if (process.env.OCR_RESOLVE_OUTDATED !== 'true' || !repositoryAllowed(job.repo, cfg)
+      || job.env.find(e => e.name === 'GIT_PROVIDER')?.value !== 'github') return;
+  const {repo, pr, head} = job;
+  const read = await installationToken(repo, cfg);
+  const { ledger, sticky } = await discoverHistory(cfg.gh, read, repo, pr,
+    { OCR_GITHUB_APP_ID: String(cfg.appId), OCR_BOT_LOGIN: cfg.botLogin });
+  if (ledger?.phase !== 'published' || ledger.run.head !== head || ledger.run.startedAt !== startedAt) return;
+  const depth = checkpointDepth(job) || process.env.OCR_REVIEW_DEPTH || 'deep';
+  const marker = parseCheckpoint(sticky.body, depth);
+  if (!marker?.policy || marker.head !== head || marker.base !== ledger.run.base) return;
+  const resolvedCommentIds = new Set(), reopenedCommentIds = new Set();
+  for (const item of ledger.items) {
+    if (!item.comment) continue;
+    if (item.state === 'resolved') resolvedCommentIds.add(item.comment.id);
+    else if (item.reopened > 0) reopenedCommentIds.add(item.comment.id);
+  }
+  if (!resolvedCommentIds.size && !reopenedCommentIds.size) return;
+  const token = await installationToken(repo, cfg, true);
+  const result = await resolveOutdated({ provider: 'github', token, repo, pr, expectedHead: head,
+    botLogin: sticky.user.login, mode: 'true', installationWrite: true, findings: [], resolvedCommentIds, reopenedCommentIds });
+  log('GitHub thread synchronization', repo, pr, result);
+  return result;
 }
 
 export async function createRunner(cfg = config()) {
@@ -825,7 +871,7 @@ export async function createRunner(cfg = config()) {
     root: cfg.root, image: cfg.jobImage, docker: cfg.docker, analysisImage: process.env.OCR_ANALYSIS_IMAGE,
     deadlineSeconds: cfg.deadlineSeconds,
     uid: Number(process.env.OCR_WORKER_UID || 1000), gid: Number(process.env.OCR_WORKER_GID || 1000),
-    resolveEnv: resolveJobEnv,
+    resolveEnv: resolveJobEnv, onSuccess: syncPublishedThreads,
     verifyHead: true,
     checkJob: job => checkJobOpen(job, config(), undefined, { includeHead: true }),
   });

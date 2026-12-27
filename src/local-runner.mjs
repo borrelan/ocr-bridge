@@ -84,11 +84,11 @@ export class LocalRunner {
    * @param {{root:string, image:string, analysisImage?:string, docker?:string, maxRunning?:number,
    * maxQueued?:number, deadlineSeconds?:number, resolveEnv:(job:Job)=>Promise<Record<string,string>>,
    * requireNfs?:boolean, uid?:number, gid?:number, verifyHead?:boolean, checkJob?:(job:Job)=>Promise<void|{state:string,head:string}>,
-   * execFile?:typeof nativeExecFile, spawn?:typeof nativeSpawn}} options
+   * onSuccess?:(job:Job,startedAt:number)=>Promise<void>, execFile?:typeof nativeExecFile, spawn?:typeof nativeSpawn}} options
    */
   constructor({ root, image, analysisImage = '', docker = 'docker', maxRunning = 1, maxQueued = 20,
     deadlineSeconds = 3600, resolveEnv, checkJob = async () => {}, verifyHead = false, requireNfs = true, uid = 1000, gid = 1000,
-    execFile = nativeExecFile, spawn = nativeSpawn }) {
+    onSuccess, execFile = nativeExecFile, spawn = nativeSpawn }) {
     if (typeof root !== 'string' || !path.isAbsolute(root) || /[,\x00-\x1f]/.test(root)
       || typeof image !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}$/.test(image)
       || typeof docker !== 'string' || !docker || docker.includes('\0')
@@ -97,11 +97,11 @@ export class LocalRunner {
       || !Number.isFinite(deadlineSeconds) || deadlineSeconds <= 0 || deadlineSeconds > 604800
       || ![uid, gid].every(v => Number.isSafeInteger(v) && v > 0)
       || typeof checkJob !== 'function' || typeof verifyHead !== 'boolean' || typeof resolveEnv !== 'function' || typeof requireNfs !== 'boolean'
-      || typeof execFile !== 'function' || typeof spawn !== 'function') throw fault('invalid_config', 'invalid runner configuration');
+      || (onSuccess !== undefined && typeof onSuccess !== 'function') || typeof execFile !== 'function' || typeof spawn !== 'function') throw fault('invalid_config', 'invalid runner configuration');
     if (analysisImage && (![analysisImage, image].every(value => /^sha256:[a-f0-9]{64}$/.test(value))
       || !path.isAbsolute(docker) || /[,\r\n]/.test(docker))) throw fault('invalid_collection_config');
     Object.assign(this, { root: path.resolve(root), image, analysisImage, docker, maxRunning, maxQueued,
-      deadlineSeconds, resolveEnv, checkJob, verifyHead, requireNfs, uid, gid, execFile, spawn });
+      deadlineSeconds, resolveEnv, checkJob, verifyHead, onSuccess, requireNfs, uid, gid, execFile, spawn });
     this.records = new Map(); this.workers = new Map(); this.serial = Promise.resolve();
     this.closing = false; this.ready = false;
   }
@@ -591,7 +591,13 @@ export class LocalRunner {
   }
 
   async _finish(record, status, reason, container) {
-    return this._exclusive(() => this._finishUnderLock(record, status, reason, container));
+    await this._exclusive(() => this._finishUnderLock(record, status, reason, container));
+    if (record.status === 'succeeded' && this.maxRunning === 1 && this.onSuccess) {
+      // Keep the serialized worker slot, but release the admission lock. A
+      // provider failure cannot change Docker's already persisted outcome.
+      try { await this.onSuccess(structuredClone(record.job), Date.parse(record.startedAt)); }
+      catch { console.error('Thread synchronization unavailable for', record.job.name); }
+    }
   }
 
   // The same terminal writer, for callers already inside the serial owner.

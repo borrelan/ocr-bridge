@@ -268,7 +268,13 @@ Finding history and GitHub's conversation state are separate. With
 Explicit `report` only previews eligible actions. Explicit `true` may synchronize
 qualified, fully bot-owned threads; human discussion and human-resolved threads
 are protected. A reopened logical finding remains visible in the report even
-when automatic conversation changes are disabled.
+when automatic conversation changes are disabled. Single-worker Docker checks
+the published generation, head and depth checkpoint before requesting a
+repository-scoped installation token with Contents write in the receiver.
+The optional per-finding `assessmentKey` binds the base and policy of the last
+observation across intervening reviews. Older entries with unknown provenance
+stay open until reassessed. Upgrade workers together before writing this field
+because older strict readers reject it.
 
 ## Persistence and ownership boundaries
 

@@ -28,8 +28,6 @@ case "$OCR_REVIEW_DEPTH" in
   quick)
     if [[ ${OCR_MANUAL_REVIEW:-} == true && ${OCR_INSTRUCTION:-} =~ ^deep([[:space:]]|$) ]]; then
       export OCR_REVIEW_DEPTH=deep
-    else
-      export OCR_RESOLVE_OUTDATED=off
     fi ;;
   deep) ;;
   *) log 'invalid OCR_REVIEW_DEPTH (use quick or deep)'; exit 2 ;;
@@ -310,10 +308,20 @@ POLICY
 read -r OCR_CHECKPOINT_POLICY_SHA compatible <<<"$policy_result"
 export OCR_CHECKPOINT_POLICY_SHA
 
-# Legacy, stale and same-head markers must never shrink a full comparison.
+# A repeated deep request with the same guidance, base and head has no new work.
+deep_request=false
+if [[ ${OCR_MANUAL_REVIEW:-} == true && ${OCR_INSTRUCTION:-} =~ ^deep([[:space:]]|$) ]]; then
+  deep_request=true
+  if ! is_off "${OCR_CHECKPOINT:-true}" && [[ $compatible == true &&
+        ${CHECKPOINT_SHA:-} == "$REVIEWED_HEAD" && ${CHECKPOINT_BASE_SHA:-} == "$BASE_SHA" ]]; then
+    log "deep review already complete for $REVIEWED_HEAD"
+    exit 0
+  fi
+fi
+# Other manual requests always ask for a fresh comparison.
 if [[ ! ${CHECKPOINT_SHA:-} =~ ^[0-9a-f]{40}$ || ! ${CHECKPOINT_BASE_SHA:-} =~ ^[0-9a-f]{40}$ ||
       ${CHECKPOINT_SHA:-} == "$REVIEWED_HEAD" || $compatible != true ||
-      ${OCR_MANUAL_REVIEW:-} == true ]] || is_off "${OCR_CHECKPOINT:-true}"; then
+      ( ${OCR_MANUAL_REVIEW:-} == true && $deep_request != true ) ]] || is_off "${OCR_CHECKPOINT:-true}"; then
   unset CHECKPOINT_SHA CHECKPOINT_BASE_SHA CHECKPOINT_POLICY_SHA
 fi
 
@@ -390,14 +398,14 @@ if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
   fi
   if git cat-file -e "${CHECKPOINT_SHA}^{commit}" 2>/dev/null \
     && git merge-base --is-ancestor "${CHECKPOINT_SHA}" "$REVIEWED_HEAD"; then
-    if [ "$OCR_REVIEW_DEPTH" = quick ]; then
+    if [ "$OCR_REVIEW_DEPTH" = quick ] || [ "$deep_request" = true ]; then
       scope="$(node --input-type=module - "$WORKER_DIR/review-context.mjs" "$FULL_FROM_SHA" "$CHECKPOINT_SHA" "$REVIEWED_HEAD" "$TMPD" <<'SCOPE'
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 const [module, base, previous, head, tmp] = process.argv.slice(2);
-const { quickScope } = await import(pathToFileURL(module));
+const { updateScope } = await import(pathToFileURL(module));
 try {
-  const { mode, exclude } = await quickScope(base, previous, head);
+  const { mode, exclude } = await updateScope(base, previous, head);
   if (exclude) fs.writeFileSync(tmp + '/scope.json', JSON.stringify(exclude), { mode: 0o600, flag: 'wx' });
   process.stdout.write(mode);
 } catch {

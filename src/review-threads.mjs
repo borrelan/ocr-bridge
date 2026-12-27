@@ -24,7 +24,7 @@ const sameLogin = (a, b) => {
 };
 
 export async function resolveOutdated({ provider, token, repo, pr, findings, botLogin, mode,
-  resolvedCommentIds, reopenedCommentIds, expectedHead }) {
+  resolvedCommentIds, reopenedCommentIds, expectedHead, installationWrite = false }) {
   const result = { resolved: 0, wouldResolve: 0, skipped: 0 };
   const lifecycle = resolvedCommentIds instanceof Set || reopenedCommentIds instanceof Set;
   if (lifecycle) Object.assign(result, { reopened: 0, wouldReopen: 0 });
@@ -36,7 +36,7 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
   const gql = async (query, variables) => {
     const bearer = typeof token === 'function' ? await token() : token;
     const res = await fetch(process.env.GITHUB_GRAPHQL_URL || 'https://api.github.com/graphql', {
-      method: 'POST',
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
       headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, variables }),
     });
@@ -102,12 +102,16 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
     return findings.some((finding) => overlaps(probe, finding));
   });
 
+  // Installation tokens can have Contents write while the viewer fields
+  // describe no user permission. For the receiver's scoped token only, let
+  // GitHub authorize the mutation and require its confirmed state.
+  const installation = lifecycle && installationWrite && mode === 'true';
   for (const thread of threads) {
     const nodeIds = (thread.comments?.nodes || []).map(comment => comment.databaseId);
     const reopen = lifecycle && thread.isResolved && nodeIds.some(id => reopenedCommentIds?.has(id))
-      && thread.viewerCanUnresolve === true && thread.resolvedBy?.__typename === 'Bot'
+      && (installation || thread.viewerCanUnresolve === true) && thread.resolvedBy?.__typename === 'Bot'
       && sameLogin(thread.resolvedBy.login, botLogin);
-    const resolve = lifecycle ? !thread.isResolved && thread.viewerCanResolve === true
+    const resolve = lifecycle ? thread.isResolved === false && (installation || thread.viewerCanResolve === true)
       && nodeIds.some(id => resolvedCommentIds?.has(id)) : !thread.isResolved && thread.isOutdated;
     if (!reopen && !resolve) continue;
     const authors = (thread.comments?.nodes || []).map((comment) => comment.author);
@@ -134,7 +138,7 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
       if (lifecycle && data?.[mutation]?.thread?.isResolved !== !reopen) throw new Error('Thread state was not confirmed.');
       if (reopen) result.reopened += 1; else result.resolved += 1;
     } catch (error) {
-      if (error.code === 'credential_refresh_failed') throw error;
+      if (installation || error.code === 'credential_refresh_failed') throw error;
       console.error('resolve_outdated: thread could not be resolved.');
     }
   }

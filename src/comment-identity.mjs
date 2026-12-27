@@ -13,10 +13,12 @@ export function ownedGithubComment(comment, env = process.env) {
 // Legacy unbound markers remain readable for history. The worker requires a
 // matching policy before it can narrow a range or carry a report forward.
 export const CHECKPOINT_RE = /^<!-- ocr-checkpoint: ([0-9a-f]{7,40}) base=([0-9a-f]{7,40})(?: policy=([0-9a-f]{64}))? -->$/i;
-export function parseCheckpoint(body) {
-  const markers = String(body || '').split(/\r?\n/).filter(line => line.includes('<!-- ocr-checkpoint:'));
+export function parseCheckpoint(body, depth = 'quick') {
+  const deep = depth === 'deep';
+  const prefix = deep ? '<!-- ocr-deep-checkpoint:' : '<!-- ocr-checkpoint:';
+  const markers = String(body || '').split(/\r?\n/).filter(line => line.includes(prefix));
   if (markers.length !== 1) return null;
-  const match = CHECKPOINT_RE.exec(markers[0]);
+  const match = CHECKPOINT_RE.exec(deep ? markers[0].replace(prefix, '<!-- ocr-checkpoint:') : markers[0]);
   if (!match) return null;
   const [, head, base, policy] = match;
   return policy ? { head, base, policy } : { head, base };

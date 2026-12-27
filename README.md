@@ -64,11 +64,11 @@ The Docker runner starts a trusted collector for the selected commit range.
 Only that collector receives the Docker socket. Treat the job image as
 host-privileged software. Review workers and source analyzers have no socket.
 Collection failure stops the review before inference. Quick review separates
-unresolved questions, disables thread resolution and skips the second sweep
+unresolved questions and skips the second sweep
 and walkthrough. Its independent verifier can request targeted reads.
 
 A trusted reviewer can request `/review deep` followed by optional guidance
-on the PR. This starts a new full-range investigation at the current head
+on the PR. The first deep review covers the full PR. Later requests with matching guidance reuse the deep checkpoint,
 using the configured effort and Analysis settings. Docker workers can reuse private quick-review questions
 for the same repository, PR, target branch, comparison base and head. Both modes retain the normal publication guards.
 Existing installations default to `deep` until explicitly switched.
@@ -254,7 +254,9 @@ so a PR that takes five pushes pays for five full reviews.
    completion evidence.
 2. On the next `pull_request` event the receiver reads that marker and passes
    `CHECKPOINT_SHA`, `CHECKPOINT_BASE_SHA` and `CHECKPOINT_POLICY_SHA` to the Job. A manual `/review`
-   never gets a checkpoint.
+   without the deep command requests a fresh review. Explicit `/review deep`
+   uses its own `ocr-deep-checkpoint` marker. An intervening quick review
+   preserves it. Repeating a compatible deep request at the same head skips inference.
 3. A versioned compatibility contract binds the trusted base rule, analyzer image,
    model, effort, language, scope, PR background and other review settings.
    Compatible rebuilds preserve it. Bump the contract in `checkpointPolicy`
@@ -262,14 +264,14 @@ so a PR that takes five pushes pays for five full reviews.
    predecessors can migrate byte-based checkpoints with matching inputs.
 4. The base must match, the requested head must be current and the checkpoint
    must be a strict ancestor. Otherwise the worker reviews the full PR.
-5. Automatic quick updates compare the push and current PR diffs. Independent
+5. Automatic quick updates and explicit deep updates compare the push and current PR diffs. Independent
    additions can use the push range. To revisit existing hunks or likely callers
    and dependencies, the worker keeps the full comparison and its analyzer
    evidence and excludes unrelated paths from model selection. Declaration,
    call and import matches are hints. Dynamic dispatch and transitive effects
    may require a manual `/review deep`. Reverted paths use the push range.
    Ambiguous paths or oversized comparisons fall back to a full review.
-   Deep mode retains full comparison unless the delta covers all prior paths.
+   A quick checkpoint cannot establish previous deep coverage.
 
 ### Resolving outdated threads
 
@@ -277,6 +279,12 @@ With `policy.resolveOutdated: report`, each GitHub run logs which of the bot's
 own outdated, unresolved threads (GraphQL `reviewThreads`) it would resolve. A
 thread with any human reply, or one whose lines a current finding still
 covers, is never touched. Once the reports look right, set it to `"true"`.
+For single-worker Docker lifecycle reviews, the receiver checks the published
+ledger and current head before syncing bot-only threads. Enable Contents write
+on the GitHub App and approve the installation change for this mode. The
+receiver requests that permission only for thread synchronization. Checkout,
+worker and refresh credentials request Contents read. Human replies and
+human resolutions remain protected. Check receiver logs for API failures.
 Gitea has no thread-resolution API, so the setting does nothing there.
 
 ## Why reviews don't converge
