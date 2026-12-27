@@ -220,8 +220,11 @@ function importLegacy(ledger, comments, context, warn) {
     if (!item) {
       const provenance = validSha(comment.commit_id) ? comment.commit_id
         : validSha(comment.original_commit_id) ? comment.original_commit_id : null;
-      const finding = { path: comment.path, content: body.replace(marker[0], '').trim()
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') };
+      // Undo one publisher encoding layer. Never interpret arbitrary HTML entities.
+      const prose = body.replace(marker[0], '').trim();
+      const content = prose.replace(/&lt;|&gt;|&amp;|<|>/g, token =>
+        ({ '&lt;': '<', '&gt;': '>', '&amp;': '&', '<': '&lt;', '>': '&gt;' })[token]);
+      const finding = { path: comment.path, content };
       if (positive(comment.line)) {
         finding.start_line = positive(comment.start_line) && comment.start_line <= comment.line ? comment.start_line : comment.line;
         finding.end_line = comment.line;

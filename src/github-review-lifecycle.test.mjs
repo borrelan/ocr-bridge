@@ -350,3 +350,13 @@ test('a deleted recorded receipt preserves the prior ledger and never recreates 
   assert.equal(state.comments.length, 0);
   assert.equal(state.reviews.length, 1, 'the deleted inline comment is not recreated');
 });
+
+test('legacy history escapes publisher prose once and preserves literal entity text', async t => {
+  const { state, publish } = await scenario(t);
+  const finding = { ...A, content: 'a < b & c > d and literal &lt; plus <script>' };
+  state.comments.push({ ...owned, id: 51, node_id: 'legacy-51', path: A.path, line: 3,
+    commit_id: '0'.repeat(40), body: commentBody(finding) });
+  await publish([], { paths: [B.path] });
+  assert.match(state.reports[0].body, /a &lt; b &amp; c &gt; d and literal &amp;lt; plus &lt;script&gt;/);
+  assert.doesNotMatch(state.reports[0].body, /<script>/);
+});

@@ -986,3 +986,18 @@ test('quick verifier recovery reuses the original session with the same range an
     }
   }
 });
+
+test('direct cached runs retain distinct bases for the same head', async t => {
+  const f = await cacheFixture(t);
+  const direct = name => f.run(f.env(name, { OCR_JOB_NAME: '' }));
+  const first = direct('one');
+  assert.equal(first.status, 0, first.stderr);
+  git(f.work, 'checkout', '-q', '-B', 'advanced', f.base);
+  const advanced = commit(f.work, 'other.txt', 'next\n', 'advance base');
+  f.publish({ 'refs/heads/main': advanced, 'refs/pull/7/head': f.head });
+  const second = direct('two');
+  assert.equal(second.status, 0, second.stderr);
+  const pins = git(f.root, '--git-dir=' + f.bare, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/ocr-retained');
+  assert.deepEqual(pins.split('\n').filter(line => line.endsWith('/base')).map(line => line.split(' ')[0]).sort(),
+    [f.base, advanced].sort());
+});

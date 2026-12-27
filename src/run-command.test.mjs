@@ -73,3 +73,17 @@ test('managed interruption waits for native flush and leaves ordinary commands a
   assert.equal(stopped.stdout,'flushed');
   assert.equal(run([process.execPath,'-e','setTimeout(()=>process.exit(7),500)'],env).status,7);
 });
+
+test('repeated termination signals cannot interrupt the native flush', () => {
+  const child = `
+    process.on('SIGINT', () => {
+      process.kill(process.ppid, 'SIGTERM');
+      setTimeout(() => { process.stdout.write('flushed'); process.exit(0); }, 80);
+    });
+    process.kill(process.ppid, 'SIGTERM');
+    setTimeout(() => process.exit(2), 1500);
+  `;
+  const result = run(['--interrupt', process.execPath, '-e', child]);
+  assert.equal(result.status, 143, result.stderr);
+  assert.equal(result.stdout, 'flushed');
+});

@@ -67,7 +67,8 @@ test('human review comments acknowledge only durable admission; reaction failure
     OCR_LLM_MODEL: 'fixture', OCR_ALLOWED_OWNERS: 'o' });
   resetSecrets();
   const receiver = createServer({ runner: { inFlight: async () => active, enqueue: async job => {
-    if (enqueueFails) throw new Error('unavailable'); events.push(['durable']); return { created: true, name: job.name };
+    if (enqueueFails) throw Object.assign(new Error('unavailable'), {code:enqueueFails});
+    events.push(['durable']); return { created: true, name: job.name };
   } } });
   await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
   t.after(() => { receiver.closeAllConnections(); receiver.close(); github.closeAllConnections(); github.close(); resetSecrets(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -91,6 +92,11 @@ test('human review comments acknowledge only durable admission; reaction failure
   assert.equal(events.filter(e => e[0] === 'durable').length, 1);
   events.length = 0; enqueueFails = true;
   assert.equal((await send()).status, 503); assert.deepEqual(events, []);
+  for (const code of ['pr_closed','pr_superseded']) {
+    enqueueFails = code;
+    assert.equal((await send()).status, 202);
+    assert.deepEqual(events, []);
+  }
   assert.equal((await send('NONE')).status, 202); assert.deepEqual(events, []);
 });
 
@@ -906,4 +912,20 @@ test('Docker jobs queued before rollout launch under current review policy witho
   assert.equal(launch.OCR_LLM_TIMEOUT, '900');
   assert.equal(launch.OCR_LLM_EXTRA_BODY, '');
   assert.equal(launch.OCR_INSTRUCTION, undefined);
+});
+
+test('receiver image context includes both runner import chains', async t => {
+  const root = new URL('../', import.meta.url);
+  const context = fs.readFileSync(new URL('.dockerignore', root), 'utf8').split('\n');
+  const recipe = fs.readFileSync(new URL('Dockerfile.receiver', root), 'utf8');
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-receiver-image-'));
+  t.after(() => fs.rmSync(app, {recursive:true,force:true}));
+  for (const line of recipe.split('\n').filter(line => line.startsWith('COPY '))) {
+    for (const file of line.split(/\s+/).slice(1,-1)) {
+      assert.ok(context.includes('!' + file), file);
+      fs.copyFileSync(new URL(file, root), path.join(app, path.basename(file)));
+    }
+  }
+  await import(path.join(app, 'receiver.mjs'));
+  await import(path.join(app, 'local-runner.mjs'));
 });

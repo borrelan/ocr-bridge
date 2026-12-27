@@ -251,7 +251,7 @@ CACHE
 run_cached_git() {
   "${COMMAND[@]}" bash --noprofile --norc -c 'exec 9<> "$1"; flock -x 9 || exit; shift; exec "$@"' \
     ocr-cache "$OCR_GIT_CACHE_DIR/lock" node -e "$CACHE_PROGRAM" "$1" "$OCR_GIT_CACHE_DIR" "$WORK" \
-    "${GIT_SCHEME}://${GIT_HOST}/${REPO}.git" "$BASE_REF" "$PR_NUMBER" "$HEAD_SHA" "${OCR_JOB_NAME:-direct-${HEAD_SHA}}" "${2:-}"
+    "${GIT_SCHEME}://${GIT_HOST}/${REPO}.git" "$BASE_REF" "$PR_NUMBER" "$HEAD_SHA" "$cache_job" "${2:-}"
 }
 
 if [ -n "${OCR_GIT_CACHE_DIR:-}" ]; then
@@ -269,6 +269,7 @@ try {
 } catch { console.error('[ocr-job] configured repository cache is missing or unsafe'); process.exit(1); }
 CACHE_PATH
   then exit 1; fi
+  cache_job="${OCR_JOB_NAME:-direct-$(node -p 'require("node:crypto").randomUUID()')}"
   if ! run_cached_git bootstrap; then exit 1; fi
 else
   git init -q

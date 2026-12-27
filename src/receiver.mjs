@@ -520,7 +520,10 @@ async function createJob(args, runner) {
     if (result.created) metrics.jobsCreated += 1;
     return result;
   } catch (err) {
-    if (err.code === 'pr_superseded') { metrics.ignored += 1; return { created: false, name: job.name }; }
+    if (err.code === 'pr_superseded' || err.code === 'pr_closed') {
+      metrics.ignored += 1;
+      return { created: false, name: job.name, cancelled: true };
+    }
     metrics.jobErrors += 1;
     throw err;
   }
@@ -609,7 +612,7 @@ async function handle(provider, event, payload, runner) {
       await acknowledge();
       return;
     }
-    await createJob({
+    const result = await createJob({
       provider,
       repo,
       pr: number,
@@ -620,7 +623,7 @@ async function handle(provider, event, payload, runner) {
       prTitle: pr.title,
       prBody: pr.body,
     }, runner);
-    await acknowledge();
+    if (!result.cancelled) await acknowledge();
   }
 }
 

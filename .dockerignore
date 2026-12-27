@@ -12,6 +12,7 @@
 !src/review-context.mjs
 !src/review-threads.mjs
 !src/local-runner.mjs
+!src/source-collection.mjs
 !src/run-review.sh
 !src/run-command.mjs
 !src/post-review.mjs

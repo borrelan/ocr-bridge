@@ -11,10 +11,14 @@ if (files.status !== 0 || !files.stdout) {
   process.exitCode = 1;
 } else {
   let checked = 0;
+  const parsers = {
+    mjs: [process.execPath, '--check'],
+    sh: ['bash', '-n'],
+    py: ['python3', '-c', 'import ast,pathlib,sys;ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"),filename=sys.argv[1])'],
+  };
   for (const file of files.stdout.split('\0').filter(Boolean)) {
-    const [program, args] = file.endsWith('.mjs') ? [process.execPath, ['--check', file]]
-      : file.endsWith('.sh') ? ['bash', ['-n', file]]
-        : ['python3', ['-c', 'import ast,pathlib,sys;ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"),filename=sys.argv[1])', file]];
+    const [program, ...args] = parsers[file.split('.').at(-1)];
+    args.push(file);
     const result = spawnSync(program, args, { cwd, stdio: 'inherit', timeout: 10000 });
     if (result.status !== 0) {
       console.error(`Syntax check failed: ${file}`);

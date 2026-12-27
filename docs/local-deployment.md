@@ -16,7 +16,7 @@ including the App ID, webhook secret, bot login and referenced credential paths.
 It uses Node dotenv syntax: never `source`, `eval` or execute it as a shell file.
 Set `OCR_RUNNER=docker` explicitly. Exported environment values override
 Node's `.env.local` values. `npm start` preserves the original environment-only
-startup; `npm run start:local` loads `.env.local` (Node 20.6 or newer).
+startup; `npm run start:local` loads `.env.local` (Node 20.12 or newer).
 
 `OCR_DATA_ROOT` must already exist on a mounted NFS filesystem. There is no local
 fallback: missing mounts or unsafe paths stop dispatch. Workspaces, OCR sessions,

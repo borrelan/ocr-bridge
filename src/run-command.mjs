@@ -50,7 +50,7 @@ if (!args.length || (deadline !== undefined && (!Number.isSafeInteger(deadline) 
     stop('SIGINT');
   }, deadline - Date.now() - 60000);
   const onTerm = () => stop('SIGTERM'), onInt = () => stop('SIGINT');
-  process.once('SIGTERM', onTerm); process.once('SIGINT', onInt);
+  process.on('SIGTERM', onTerm); process.on('SIGINT', onInt);
   child.once('error', () => { console.error('[ocr-job] command could not start'); process.exitCode = 1; });
   child.once('close', code => {
     clearInterval(poll); clearTimeout(budgetTimer); clearTimeout(hardTimer);
