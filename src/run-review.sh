@@ -225,7 +225,13 @@ try {
     checkout(['config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*']);
     checkout(['update-ref', '--stdin'], 'update refs/remotes/origin/' + baseRef + ' ' + base
       + '\nupdate refs/remotes/origin/pr-' + pr + ' ' + head + '\n');
-    checkout(['checkout', '-q', '--detach', 'refs/remotes/origin/pr-' + pr]);
+    if (process.env.OCR_COLLECTION_DIR && process.env.OCR_REVIEW_DEPTH === 'quick') {
+      // Managed range reviews and collectors read both revisions from Git.
+      checkout(['update-ref', '--no-deref', 'HEAD', head]);
+      checkout(['read-tree', head]);
+    } else {
+      checkout(['checkout', '-q', '--detach', 'refs/remotes/origin/pr-' + pr]);
+    }
   } else if (operation === 'checkpoint' && /^[0-9a-f]{7,40}$/.test(checkpoint)) {
     let oid = commit(checkpoint, true);
     if (!oid) {
@@ -574,29 +580,53 @@ fi
 [ -n "${OCR_MAX_TOOLS:-}" ] && TUNING_ARGS+=(--max-tools "${OCR_MAX_TOOLS}")
 
 do_review() {
+  local result=$1 logname=$2
+  shift 2
   "${COMMAND[@]}" --interrupt ocr review \
     --from "${OCR_FROM_SHA}" \
     --to "origin/pr-${PR_NUMBER}" \
     --format json \
     --audience agent \
-    --output "$TMPD/result.json" \
+    --output "$TMPD/$result.json" \
     --concurrency "${OCR_CONCURRENCY:-8}" \
     "${EVIDENCE_ARGS[@]}" \
     "${TUNING_ARGS[@]}" \
     "${BACKGROUND_ARGS[@]}" \
     "${RULE_ARGS[@]}" \
-    >"$TMPD/ocr.stdout" 2>"$TMPD/ocr.stderr"
+    "$@" >"$TMPD/$logname.stdout" 2>"$TMPD/$logname.stderr"
+}
+
+recovery_id() {
+  node --input-type=module - "$WORKER_DIR/review-coverage.mjs" "$OCR_FROM_SHA" "$HEAD_SHA" "$TMPD/result.json" "$@" <<'JS'
+import fs from 'node:fs';
+const [, , modulePath, base, head, parent, child] = process.argv;
+const { quickRecovery } = await import(modulePath);
+const read = path => JSON.parse(fs.readFileSync(path, 'utf8'));
+const id = quickRecovery(read(parent), base, head, child ? read(child) : undefined);
+if (!id) process.exit(1);
+console.log(id);
+JS
 }
 
 trap - ERR
 set +e
-do_review
+do_review result ocr
 rc=$?
-if [ "${rc}" -ne 0 ] || [ ! -s "$TMPD/result.json" ]; then
+if [ "$OCR_REVIEW_DEPTH" = quick ] && [ "$rc" = 1 ] && [ -s "$TMPD/result.json" ]; then
+  # Keep the original report on any recovery failure. Never replay all files on fallback.
+  if [ "${OCR_MAX_TOKENS_BUDGET:-0}" = 0 ] && [ "${OCR_TASK_TIMEOUT:-0}" = 0 ] &&
+      resume=$(recovery_id) && node "$WORKER_DIR/review-api.mjs" --check-open; then
+    log "resuming failed quick review items from $resume"
+    if do_review retry retry --resume "$resume" && recovery_id "$TMPD/retry.json" >/dev/null &&
+        cp "$TMPD/result.json" "$TMPD/partial.json" && mv "$TMPD/retry.json" "$TMPD/result.json"; then
+      rc=0
+    fi
+  fi
+elif [ "${rc}" -ne 0 ] || [ ! -s "$TMPD/result.json" ]; then
   if [ -n "${OCR_LLM_FALLBACK_MODEL:-}" ] && [ "$rc" != 124 ] && [ "$rc" != 130 ] && [ "$rc" != 137 ] && [ "$rc" != 143 ]; then
     log "primary review failed (rc=${rc}); retrying with ${OCR_LLM_FALLBACK_MODEL}"
     ocr config set llm.model "${OCR_LLM_FALLBACK_MODEL}"
-    do_review
+    do_review result ocr
     rc=$?
   fi
 fi

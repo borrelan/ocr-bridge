@@ -41,9 +41,16 @@ The bridge adds no default total cap. These are separate from the finite
 `OCR_MAX_TOKENS` per-group context ceiling and the existing job deadline.
 An analysis token-budget stop does not establish that file review stopped on a
 budget. Native review cancellation, timeouts and failed items remain visible.
-Native `--analysis` rejects `--resume`; the bridge does not invent a continuation
-engine or automatically replay reviews. Full selected-PR completion still
-requires an authoritative complete manifest from the actual operator run.
+Quick reviews with partial verifier failures can resume once in the same job.
+The worker rechecks the open PR and uses the same session, range, rules, evidence
+and job deadline. Positive task timeouts or review token budgets disable this
+retry. The original partial report survives unless the complete child reuses
+every successful item and completes exactly the failed items. Both reports
+remain available to operators. Deep analysis never uses this recovery path.
+
+Low-severity performance observations stay in the summary. The quick report
+groups open questions by file and exact message, shows one example per displayed
+file and retains the full list in the native result.
 
 ## Inputs and identity
 

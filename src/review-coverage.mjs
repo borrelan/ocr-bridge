@@ -48,3 +48,28 @@ export const reportStatus = (data) => {
   return ['complete', 'success'].includes(status) && manifest?.terminal_state === 'complete' && reviewCoverage(data).complete
     ? 'Complete' : 'Unknown';
 };
+
+// Only a complete child of this exact partial can replace the publication input.
+export function quickRecovery(parent, base, head, child) {
+  const bound = d => d?.manifest?.input?.resolved_base === base
+    && d.manifest.input.resolved_head === head && d.session_id === d.manifest.run_id
+    && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(d.session_id);
+  if (!bound(parent) || reportStatus(parent) !== 'Partial' || parent.manifest.terminal_state !== 'partial'
+      || !unavailableFilters(parent).length) return '';
+  const { counts, coveredPaths } = reviewCoverage(parent);
+  if (!coveredPaths.size || !counts.failed || counts.waived) return '';
+  if (child === undefined) return parent.session_id;
+  if (!bound(child) || reportStatus(child) !== 'Complete' || child.session_id === parent.session_id
+      || child.manifest.parent_run_id !== parent.session_id
+      || child.manifest.input.source_artifact_sha256 !== parent.manifest.input.source_artifact_sha256) return '';
+  const before = parent.manifest.coverage, after = child.manifest.coverage;
+  const same = (items, expected) => {
+    const byID = new Map(expected.map(item => [item.item_id, item]));
+    return items.length === expected.length && items.every(item => {
+      const prior = byID.get(item.item_id);
+      return prior && item.path === prior.path && item.old_path === prior.old_path && item.fingerprint === prior.fingerprint;
+    });
+  };
+  return same(after.reused, [...before.completed, ...before.reused]) && same(after.completed, before.failed)
+    && same(after.excluded, before.excluded) ? child.session_id : '';
+}

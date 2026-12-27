@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { spawn, fork } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LocalRunner } from './local-runner.mjs';
@@ -1136,4 +1137,30 @@ test('interrupted collection stops and removes only the exact owned run, or noth
   await cleanupCollection(command, run);
   await assert.rejects(cleanupCollection(command, 'invalid'));
   assert.deepEqual(seen.map(args => args[0]), ['ps', 'inspect', 'stop', 'rm', 'ps']);
+});
+
+test('collector scratch is private, local to its run and retained until the producer stops', async t => {
+  const { collectionScratch, cleanupCollection } = await import('./source-collection.mjs');
+  const run = randomUUID(), other = randomUUID();
+  const absent = async () => '';
+  t.after(async () => {
+    await cleanupCollection(absent, run);
+    await cleanupCollection(absent, other);
+  });
+  const create = id => collectionScratch(id, process.getuid(), process.getgid());
+  await assert.rejects(create('../unsafe'));
+  const first = await create(run), second = await create(other);
+  assert.match(first, /^\/dev\/shm\//);
+  assert.equal((await fs.stat(first)).mode & 0o777, 0o700);
+  await fs.writeFile(path.join(first, 'file'), 'retained');
+  await assert.rejects(create(run));
+  await assert.rejects(cleanupCollection(async args => {
+    if (args[0] === 'ps') return 'a'.repeat(64);
+    if (args[0] === 'inspect') return 'true';
+    throw Error('stop failed');
+  }, run), /stop failed/);
+  assert.equal(await fs.readFile(path.join(first, 'file'), 'utf8'), 'retained');
+  await cleanupCollection(absent, run);
+  await assert.rejects(fs.stat(first), {code:'ENOENT'});
+  assert.ok((await fs.stat(second)).isDirectory());
 });

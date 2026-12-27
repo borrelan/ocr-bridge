@@ -160,8 +160,10 @@ export const normalizeFindings = (
   );
   const routed = (finding) => {
     const rank = severityRank(finding.severity);
+    const category = String(finding.category || '').trim().toLowerCase();
+    if (rank === SEVERITY_RANK.low && category === 'performance') return true;
     if (threshold > 0 && rank > 0 && rank <= threshold) return true;
-    return categories.has(String(finding.category || '').trim().toLowerCase());
+    return categories.has(category);
   };
   const keepInline = unique.filter((finding) => !routed(finding));
   // Medium and unknown severities are never silently treated as cosmetic nits.
@@ -379,8 +381,33 @@ export const buildSummary = ({
   const questions = notices.filter(w => w?.type === 'investigation_needed');
   if (questions.length) {
     lines.push('', '#### Questions for deeper review', '');
-    for (const q of questions.slice(0, MAX_DETAILS)) lines.push(`- \`${safeInline(q.file)}\` — ${safeInline(q.message)}`);
-    if (questions.length > MAX_DETAILS) lines.push(`- …and ${questions.length - MAX_DETAILS} more`);
+    // Presentation only: retain exact path/message identity and the raw warnings.
+    /** @type {Map<string, Set<string>>} */
+    const byFile = new Map();
+    let unique = 0;
+    for (const question of questions) {
+      const file = String(question.file ?? '');
+      const message = String(question.message ?? '');
+      if (!byFile.has(file)) byFile.set(file, new Set());
+      const messages = byFile.get(file);
+      if (!messages.has(message)) { messages.add(message); unique++; }
+    }
+    const consolidated = questions.length > MAX_DETAILS || byFile.size < questions.length;
+    if (consolidated) lines.push(`${unique} unique questions across ${byFile.size} files.`, '');
+    const detail = value => safeInline(value.length > 500
+      ? `${value.slice(0, 500).replace(/[\uD800-\uDBFF]$/, '')}… (truncated)` : value);
+    let shown = 0, represented = 0;
+    for (const [file, messages] of byFile) {
+      if (shown === MAX_DETAILS) break;
+      const remaining = messages.size - 1;
+      lines.push(`- \`${detail(file)}\` — ${detail(messages.values().next().value)}`
+        + (remaining ? ` (${remaining} more unique question${remaining === 1 ? '' : 's'})` : ''));
+      shown++; represented += messages.size;
+    }
+    if (byFile.size > shown) {
+      lines.push(`- …${unique - represented} unique questions omitted across ${byFile.size - shown} additional files`);
+    }
+    if (consolidated) lines.push('', '_Full question list retained in the review result._');
   }
   const warnings = [...notices.filter(w => !['quick_review', 'investigation_needed'].includes(w?.type)), ...publicationWarnings];
   if (warnings.length > 0) {

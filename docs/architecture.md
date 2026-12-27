@@ -81,7 +81,9 @@ recovery; Kubernetes and direct workers without this value use the cold path.
 The existing worker Git bootstrap holds a per-repository kernel `flock` through
 bare initialization, fresh remote fetch, exact-head verification, retained-ref
 pinning and shared-clone setup. It releases the lock before review. The checkout
-has its own `.git`, refs, HEAD and index; only objects are borrowed. Both base
+has its own `.git`, refs, HEAD and index. Only objects are borrowed.
+Managed quick jobs populate the index without writing a working tree. Source
+reads use the pinned Git objects. Deep jobs still materialize the checkout. Both base
 and head, plus borrowed checkpoint commits, have stable retained refs. Automatic
 GC/maintenance and eviction are disabled. Later maintenance must take that same
 lock and preserve every retained borrower's pins. A missing or unsafe cache,

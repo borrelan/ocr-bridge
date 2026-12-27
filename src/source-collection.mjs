@@ -21,8 +21,28 @@ export async function collectionRange(request, repo, cache, head) {
   return raw.slice(0, 40);
 }
 
-async function owned(command, runId) {
+function scratchRoot(runId) {
   if (!/^[0-9a-f-]{36}$/.test(runId)) throw new Error('invalid collection run');
+  return '/dev/shm/ocr-collect-' + runId;
+}
+
+// Only the disposable source exports use host RAM. Docker must see the
+// producer's absolute source paths when it binds them into nested analyzers.
+export async function collectionScratch(runId, uid, gid) {
+  const root = scratchRoot(runId);
+  const mem = await fs.statfs('/dev/shm');
+  // Two 128 MiB trees plus per-file rounding, directories and tool state.
+  if (mem.type !== 0x01021994 || mem.bavail * mem.bsize < 512 * 1024 ** 2 || mem.ffree < 40000)
+    throw new Error('insufficient collector tmpfs');
+  await fs.mkdir(root, { mode: 0o700 });
+  const dir = path.join(root, 'export');
+  await fs.mkdir(dir, { mode: 0o700 });
+  await fs.chown(dir, uid, gid);
+  return dir;
+}
+
+async function owned(command, runId) {
+  scratchRoot(runId);
   const name = 'ocr-collect-' + runId;
   const text = await command(['ps', '-aq', '--no-trunc', '--filter', 'name=^/' + name + '$', '--filter', 'label=ocr-bridge.collect=' + runId]);
   if (text && !/^[a-f0-9]{64}\n?$/.test(text)) throw new Error('invalid collector identity');
@@ -31,10 +51,18 @@ async function owned(command, runId) {
 
 export async function cleanupCollection(command, runId) {
   const id = await owned(command, runId);
-  if (!id) return;
-  if ((await command(['inspect', '--format', '{{.State.Running}}', id])).trim() === 'true')
-    await command(['stop', '--time=20', id], { timeoutMs: 30000 });
-  await command(['rm', id]);
+  if (id) {
+    if ((await command(['inspect', '--format', '{{.State.Running}}', id])).trim() === 'true')
+      await command(['stop', '--time=20', id], { timeoutMs: 30000 });
+    await command(['rm', id]);
+  }
+  const root = scratchRoot(runId);
+  let stat;
+  try { stat = await fs.lstat(root); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700)
+    throw new Error('unsafe collector scratch');
+  await fs.rm(path.join(root, 'export'), { recursive: true, force: true });
+  await fs.rmdir(root);
 }
 
 export async function collectForWorker({ command, root, record, cache, output, image, analysis, docker, uid, gid, signal, deadline }) {
@@ -55,6 +83,7 @@ export async function collectForWorker({ command, root, record, cache, output, i
     // Reattach to the exact private producer after a receiver restart.
     let id = await owned(command, runId);
     if (!id) {
+      const scratch = await collectionScratch(runId, uid, gid);
       const socket = '/var/run/docker.sock';
       const args = ['create', '--pull=never', '--name', name, '--label', 'ocr-bridge.collect=' + runId,
         '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
@@ -65,7 +94,8 @@ export async function collectForWorker({ command, root, record, cache, output, i
         '--mount', 'type=bind,src=' + docker + ',dst=/usr/local/bin/docker,readonly',
         '--mount', 'type=bind,src=' + socket + ',dst=' + socket,
         '--mount', 'type=bind,src=' + output + ',dst=' + output,
-        '--env', 'HOME=' + output, '--env', 'TMPDIR=' + output, '--env', 'OCR_NO_UPDATE=1',
+        '--mount', 'type=bind,src=' + scratch + ',dst=' + scratch,
+        '--env', 'HOME=' + scratch, '--env', 'TMPDIR=' + scratch, '--env', 'OCR_NO_UPDATE=1',
         image, 'collect', '--repo', '/workspace/repo', '--from', base, '--to', job.head,
         '--analysis-image', analysis, '--output', path.join(output, 'pending.json')];
       id = (await command(args)).trim();

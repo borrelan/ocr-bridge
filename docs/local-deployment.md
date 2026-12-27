@@ -24,6 +24,12 @@ temporary files, results, durable queue records and redacted worker logs stay
 under that root. Docker layers and the immutable Node runtime use local storage;
 Docker overlay storage must not be placed on NFS.
 
+The trusted collector needs host-visible tmpfs at `/dev/shm` with at least
+512 MiB and 40,000 free inodes at admission. Its private per-run exports are
+bound at the same absolute path for nested analyzers and removed after the
+producer stops. The evidence bundle remains on NFS. An unavailable scratch
+mount fails collection before model dispatch.
+
 New Docker jobs reuse `OCR_DATA_ROOT/cache/git/<sha256>` for Git objects. The
 derived key separates providers, scheme/authorities and repositories. There is
 no cache-root option or local-disk fallback. LocalRunner mounts only the selected

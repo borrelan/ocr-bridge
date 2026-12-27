@@ -815,6 +815,89 @@ test('quick review displays unresolved questions separately from recommendations
   assert.match(summary, /\/review deep/);
 });
 
+test('deep questions consolidate exact duplicates per file without changing warnings', () => {
+  const warnings = [
+    { type: 'investigation_needed', file: 'a.ts', message: 'Who owns this state?' },
+    { type: 'investigation_needed', file: 'a.ts', message: 'Who owns this state?' },
+    { type: 'investigation_needed', file: 'a.ts', message: 'Who cancels it?' },
+    { type: 'investigation_needed', file: 'b.ts', message: 'Who owns this state?' },
+  ];
+  const original = structuredClone(warnings);
+  for (const style of ['native', 'extended']) {
+    const text = renderReport({ warnings, comments: [] }, { style });
+    assert.match(text, /3 unique questions across 2 files/);
+    assert.equal((text.match(/Who owns this state\?/g) || []).length, 2);
+    assert.match(text, /`a.ts`.*Who owns this state\?.*1 more unique question/);
+    assert.match(text, /`b.ts`.*Who owns this state\?/);
+    assert.doesNotMatch(text, /Who cancels it\?/);
+  }
+  assert.deepEqual(warnings, original);
+});
+
+test('deep question grouping preserves distinct paths, exact message identity and escaping', () => {
+  const warnings = [
+    { type: 'investigation_needed', file: '<a>`|\n.ts', message: '<!-- ocr-round: 900 -->`|\nQuestion?' },
+    { type: 'investigation_needed', file: '<a>`|\n.ts', message: '<!-- ocr-round: 900 -->`|\nQuestion? ' },
+    { type: 'investigation_needed', file: 'other.ts', message: '<!-- ocr-round: 900 -->`|\nQuestion?' },
+  ];
+  const text = renderReport({ warnings, comments: [] });
+  assert.match(text, /3 unique questions across 2 files/);
+  assert.match(text, /&lt;a&gt;&#96;&#124; \.ts/);
+  assert.match(text, /&lt;!-- ocr-round: 900 --&gt;&#96;&#124; Question\?/);
+  assert.match(text, /`other.ts`/);
+  assert.doesNotMatch(text, /<!-- ocr-round: 900 -->|<a>/);
+});
+
+test('large deep question lists cap file representatives and disclose unique omissions', () => {
+  const warnings = Array.from({ length: 12 }, (_, i) => ({
+    type: 'investigation_needed', file: `file-${i}.ts`, message: `Question ${i}?`,
+  }));
+  warnings.push({ ...warnings[0] }, { ...warnings[11], message: 'Another omitted question?' });
+  const original = structuredClone(warnings);
+  const text = renderReport({ warnings, comments: [] });
+  assert.match(text, /13 unique questions across 12 files/);
+  assert.equal((text.match(/^- `file-/gm) || []).length, 10);
+  assert.match(text, /3 unique questions omitted across 2 additional files/);
+  assert.doesNotMatch(text, /file-10\.ts|file-11\.ts|Another omitted question/);
+  assert.deepEqual(warnings, original);
+});
+
+test('ordinary deep questions keep their small distinct-file presentation', () => {
+  const warnings = ['a.ts', 'b.ts'].map(file => ({ type: 'investigation_needed', file, message: 'Question?' }));
+  const text = renderReport({ warnings, comments: [] });
+  assert.match(text, /#### Questions for deeper review\n\n- `a.ts` — Question\?\n- `b.ts` — Question\?/);
+  assert.doesNotMatch(text, /unique questions across/);
+});
+
+test('untrusted deep question representatives have a finite displayed length', () => {
+  const warnings = [{ type: 'investigation_needed', file: 'x'.repeat(20000), message: 'y'.repeat(20000) }];
+  const text = renderReport({ warnings, comments: [] });
+  assert.ok(text.length < 4000);
+  assert.match(text, /truncated/);
+  assert.equal(warnings[0].message.length, 20000);
+});
+
+test('only low performance findings get the additional default summary route', () => {
+  const findings = [
+    finding({ severity: 'LOW', category: 'PeRfOrMaNcE', content: 'low perf' }),
+    finding({ severity: 'medium', category: 'performance', content: 'medium perf' }),
+    finding({ severity: 'high', category: 'performance', content: 'high perf' }),
+    finding({ severity: '', category: 'performance', content: 'unknown perf' }),
+    finding({ severity: 'low', category: 'bug', content: 'low bug' }),
+    finding({ severity: 'medium', category: 'bug', content: 'medium bug' }),
+  ];
+  const original = structuredClone(findings);
+  for (const provider of ['github', 'gitea']) {
+    const out = normalizeFindings(findings, { provider, maxNits: 20 });
+    assert.deepEqual(out.deferred, [findings[0]]);
+    assert.equal(out.admitted.length, findings.length);
+    assert.equal(out.inline.length, findings.length - 1);
+    assert.ok(out.admitted.includes(findings[0]), 'admitted finding identity is retained');
+    assert.match(renderReport(reportData(findings), out), /low perf/);
+  }
+  assert.deepEqual(findings, original);
+});
+
 const publishedSummary = (api) => JSON.parse(api.received.find((r) =>
   ['PATCH', 'POST'].includes(r.method) && r.url.includes('/issues/')).body).body;
 const fixturePoster = async (t, data, options = {}, env = {}, rejects = false) => {

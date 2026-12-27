@@ -411,6 +411,22 @@ if (index !== -1) {
   }
 }
 fs.appendFileSync(${JSON.stringify(inferenceLog)}, 'inference\\n');
+if (process.env.TEST_RECOVER) {
+ const retry = args.includes('--resume');
+ const session = '11111111-1111-4111-8111-111111111111';
+ const mode = process.env.TEST_RECOVER;
+ const complete = retry && mode !== 'partial';
+ const status = complete ? 'complete' : 'partial';
+ const a = {item_id:'a'.repeat(64),fingerprint:'b'.repeat(64),path:'a.rs'};
+ const b = {item_id:'c'.repeat(64),fingerprint:'d'.repeat(64),path:'b.rs'};
+ const coverage = {selected:[a,b],completed:complete?[b]:[a],reused:complete?[a]:[],failed:complete?[]:[b],excluded:[],waived:[]};
+ if (complete && mode === 'mismatch') { coverage.reused = [b]; coverage.completed = [a]; }
+ const input = {resolved_base:comparisonBase,resolved_head:mode==='stale'?'0'.repeat(40):comparisonHead};
+ const manifest = {schema_version:'ocr.run-manifest/v1',run_id:session,terminal_state:status,input,coverage};
+ if (retry) { manifest.parent_run_id=mode==='wrong'?'other':session;manifest.run_id='22222222-2222-4222-8222-222222222222'; }
+ fs.writeFileSync(args[args.indexOf('--output')+1],JSON.stringify({session_id:manifest.run_id,status,manifest,comments:[],warnings:complete?[]:[{type:'review_filter_unavailable'}]}));
+ process.exit(complete?0:1);
+}
 if (process.env.TEST_FAIL_PRIMARY === '1'
     && fs.readFileSync(${JSON.stringify(argvLog)}, 'utf8').trim().split('\\n').length === 1) process.exit(7);
 fs.writeFileSync(args[args.indexOf('--output') + 1], JSON.stringify({status:'complete',comments:[]}));
@@ -936,10 +952,37 @@ test('managed collection binds the fresh checkout to the review and fails closed
     if (name === 'valid') {
       assert.equal(result.status, 0, result.stderr);
       assert.ok(result.reviews[0].includes('--evidence ' + output));
+      assert.equal(fs.existsSync(path.join(args.OCR_WORKDIR, 'src/a.rs')), false);
+      assert.equal(git(args.OCR_WORKDIR, 'rev-parse', 'HEAD'), f.head);
+      assert.equal(git(args.OCR_WORKDIR, 'show', 'HEAD:src/a.rs'), 'fn first() {}');
+      assert.equal(git(args.OCR_WORKDIR, 'ls-files', 'src/a.rs'), 'src/a.rs');
     } else {
       assert.notEqual(result.status, 0);
       assert.equal(result.reviews.length, 0);
     }
     fs.rmSync(path.join(f.root, 'ocr.log'), { force: true });
+  }
+});
+
+test('quick verifier recovery reuses the original session with the same range and evidence at most once', async t => {
+  for (const mode of ['success', 'partial', 'wrong', 'mismatch', 'stale', 'budget']) {
+    const f = await evidenceFixture(t);
+    write(f.evidenceRoot, 'o/r/' + f.head + '.json', JSON.stringify(f.bundle));
+    const r = f.run({ ...f.env, TEST_RECOVER: mode, OCR_REVIEW_DEPTH:'quick',
+      OCR_LLM_FALLBACK_MODEL:'backup', OCR_MAX_TOKENS_BUDGET:mode==='budget'?'1000':'0' });
+    assert.equal(r.posts.length, 1, r.stderr);
+    assert.equal(r.status, mode==='success'?0:1, r.stderr);
+    assert.equal(r.posts[0].result.status,mode==='success'?'complete':'partial');
+    assert.equal(f.calls().length, ['stale','budget'].includes(mode)?1:2);
+    assert.ok(!r.configs.some(c=>c.includes('backup')));
+    const [parent, child] = f.calls();
+    if (!['stale','budget'].includes(mode)) {
+      assert.ok(child.includes('--resume'));
+      assert.equal(child[child.indexOf('--resume')+1],'11111111-1111-4111-8111-111111111111');
+      for (const opt of ['--from','--to','--rule','--evidence']) {
+        assert.ok(parent.includes(opt) && child.includes(opt));
+        assert.equal(child[child.indexOf(opt)+1],parent[parent.indexOf(opt)+1]);
+      }
+    }
   }
 });
