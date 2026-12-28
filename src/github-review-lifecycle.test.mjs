@@ -220,6 +220,25 @@ test('default nits-once retries preserve the round and cannot hide uncertain del
   assert.equal(state.comments.length, 0);
 });
 
+test('prior uncertainty blocks replay and checkpoint advancement but not independent creates', async t => {
+  for (const split of [false, true]) {
+    const { state, publish } = await scenario(t);
+    const incomplete = { rejected: true, errorCode: 'publication_incomplete' };
+    state.failCreate = 'uncommitted';
+    await publish([A], incomplete);
+    const fresh = Array.from({ length: split ? 2 : 51 }, (_, i) => ({
+      ...B, start_line: i + 1, end_line: i + 1, content: 'Missing check for input ' + i,
+      existing_code: 'check' + i + '()',
+    }));
+    if (split) state.createOutcomes = ['reject'];
+    await publish([A, ...fresh], { ...incomplete, sequence: 2 });
+    assert.equal(state.comments.length, fresh.length);
+    assert.ok(state.comments.every(c => c.path === B.path));
+    assert.equal(stateOf(state).items.find(item => item.finding.path === A.path).delivery, 'uncertain');
+    assert.equal(parseCheckpoint(state.reports[0].body), null);
+  }
+});
+
 test('a rejected batch stops its individual fallback at the first uncertain create', async t => {
   const { state, publish, api } = await scenario(t);
   const another = { ...A, start_line: 8, end_line: 8, existing_code: 'handle.close()',

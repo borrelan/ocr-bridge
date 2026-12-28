@@ -217,6 +217,7 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
     }
     pending.push({ entry, inline: { ...inline, body: inlineBody(entry) } });
   }
+  // Return whether this submission permits the next independent create.
   const submit = async batch => {
     for (const { entry } of batch) entry.delivery = 'uncertain';
     await save(false);
@@ -235,15 +236,14 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
       for (const { entry } of batch) entry.delivery = 'pending';
       if (batch.length > 1) {
         for (let i = 0; i < batch.length; i++) {
-          await submit([batch[i]]);
-          if (warnings.some(w => w.code === 'publication_uncertain')) {
+          if (!await submit([batch[i]])) {
             for (const item of batch.slice(i + 1)) { item.entry.delivery = 'pending'; unplaced(item.entry); }
-            break;
+            return false;
           }
         }
-        return;
+        return true;
       }
-      batch[0].entry.delivery = 'unplaced'; unplaced(batch[0].entry); return;
+      batch[0].entry.delivery = 'unplaced'; unplaced(batch[0].entry); return true;
     }
     try {
       comments = roots(await githubComments(api, token, `/repos/${repo}/pulls/${pr}/comments`));
@@ -255,10 +255,10 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
       if (entry.comment) posted++;
       else { unplaced(entry); warnings.push({ code: 'publication_uncertain', message: 'New finding publication lacks a confirmed receipt; no automatic replay was attempted.' }); }
     }
+    return batch.every(({ entry }) => Boolean(entry.comment));
   };
   for (let i = 0; i < pending.length; i += 50) {
-    await submit(pending.slice(i, i + 50));
-    if (warnings.some(w => w.code === 'publication_uncertain')) {
+    if (!await submit(pending.slice(i, i + 50))) {
       for (const item of pending.slice(i + 50)) { item.entry.delivery = 'pending'; unplaced(item.entry); }
       break;
     }
