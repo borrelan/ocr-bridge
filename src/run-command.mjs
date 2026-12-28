@@ -44,12 +44,19 @@ if (!args.length || (deadline !== undefined && (!Number.isSafeInteger(deadline) 
       }
     }, 250);
   }
-  const budgetTimer = deadline === undefined ? undefined : setTimeout(() => {
+  let budgetTimer;
+  const checkBudget = () => {
     if (requested) return;
+    const remaining = deadline - Date.now() - 60000;
+    if (remaining > 0) {
+      budgetTimer = setTimeout(checkBudget, Math.min(remaining, 2 ** 31 - 1));
+      return;
+    }
     expired = true;
     console.error('[ocr-job] execution budget exhausted; flushing native results');
     stop('SIGINT');
-  }, deadline - Date.now() - 60000);
+  };
+  if (deadline !== undefined) checkBudget();
   const onTerm = () => stop('SIGTERM'), onInt = () => stop('SIGINT');
   process.on('SIGTERM', onTerm); process.on('SIGINT', onInt);
   child.once('error', () => { console.error('[ocr-job] command could not start'); process.exitCode = 1; });

@@ -313,7 +313,7 @@ const identityLines = (context) => {
 };
 
 export const buildSummary = ({
-  data, posted = 0, total, admitted, suppressed = 0, excluded = 0, duplicates = 0,
+  data, open, posted = 0, total, admitted, suppressed = 0, excluded = 0, duplicates = 0,
   failed = [], deferred = [], checkpoint, retainedCheckpoint, retainedDeepCheckpoint, round = 0, nitsSummaryOnly = false,
   context = {}, publicationWarnings = [],
   style = 'native',
@@ -332,67 +332,76 @@ export const buildSummary = ({
     + ` · ${files.failed} failed · ${files.waived} waived · ${files.excluded} excluded.`;
   const lines = [MARKER, '### 🤖 OpenCodeReview', ''];
   const notices = Array.isArray(data.warnings) ? data.warnings : [];
-  const quick = notices.some(w => w?.type === 'quick_review');
-  if (quick) lines.push('**Quick review** · Changed hunks and prepared evidence. Request `/review deep` for a full investigation.', '');
-  if (context.OCR_REVIEW_MODE === 'scoped' && /^[1-9][0-9]*$/.test(context.OCR_SCOPED_PATHS)) {
-    lines.push(`**Incremental update** · ${context.OCR_SCOPED_PATHS} unchanged path(s) outside this review. Earlier findings on those paths remain unassessed.`, '');
-  }
-  if (unavailableFilters(data).length) {
-    lines.push('Finding validation was unavailable. Affected candidates were withheld from publication.', '');
-  }
-  if (style === 'extended') {
-    lines.push(...identityLines(context), '', statusLine, coverageLine, filesLine, '',
-      `Reviewed ${files.completed} file(s): **${count}** finding(s).`,
-      `${posted} inline + ${suppressed} already reported + ${deferred.length} summary-only + ${failed.length} unplaced = ${count} admitted.`,
-      `Excluded: ${excluded} input finding(s). Duplicate input findings: ${duplicates}.`, '',
-      ...behaviorLines(data, context),
-      'Evidence: model analysis; execution not demonstrated. Tests/builds: no execution evidence provided.', '',
-      '| Severity | Findings |', '| --- | ---: |');
+  const quick = context.OCR_REVIEW_DEPTH === 'quick' || notices.some(w => w?.type === 'quick_review');
+  const concise = context.OCR_LIFECYCLE_DIR && Number.isSafeInteger(open) && status === 'Complete'
+    && !publicationWarnings.length && !failed.length && !unavailableFilters(data).length
+    && !notices.some(w => !['quick_review', 'investigation_needed'].includes(w?.type));
+  if (concise) {
+    const scope = context.OCR_REVIEW_MODE === 'full' ? '' : ' incremental';
+    const title = open ? `${open} open finding${open === 1 ? '' : 's'}` : 'No open findings';
+    lines.push(`**${title}** · ${quick ? 'Quick' : 'Deep'}${scope} review · ${files.completed}/${files.selected} selected files · \`${safeInline(context.OCR_REVIEWED_HEAD).slice(0, 8)}\``);
   } else {
-    if (status === 'Failed') lines.push('Review could not complete.');
-    else if (status === 'Skipped') lines.push(`${SKIP_TEXT} — OCR selected no items.`);
-    else if (data.message) lines.push(safeMarkdown(data.message));
-    else lines.push(`Reviewed ${files.completed} file(s): **${count}** finding(s)`
-      + ` (${posted} inline${failed.length ? `, ${failed.length} in this summary` : ''}`
-      + `${deferred.length ? `, ${deferred.length} additional in this summary` : ''}).`);
-    lines.push('', statusLine, coverageLine, filesLine);
-  }
-  for (const severity of style === 'extended' ? ['critical', 'high', 'medium', 'low', 'unknown'] : []) {
-    const n = (admitted || []).filter((finding) => severity === 'unknown'
-      ? !severityRank(finding.severity) : String(finding.severity).toLowerCase() === severity).length;
-    lines.push(`| ${severity[0].toUpperCase()}${severity.slice(1)} | ${admitted ? n : '?'} |`);
-  }
-  if (style === 'extended') {
-    if (status === 'Skipped') lines.push('', `${SKIP_TEXT} — OCR selected no items; exclusion details may be unavailable.`);
-    else if (status === 'Failed') lines.push('', 'Review could not complete.');
-    else if (data.message) lines.push('', safeMarkdown(data.message));
-  }
-  if (data.llm?.model && status !== 'Skipped') {
-    const cached = Number(summary.cache_read_tokens || 0);
-    lines.push('', `<sub>model \`${safeInline(data.llm.model)}\` · ${safeInline(summary.total_tokens ?? '?')} tokens`
-      + `${cached ? ` (${safeInline(cached)} cached)` : ''} · ${safeInline(summary.elapsed ?? '?')}</sub>`);
-  }
-  if (incomplete.length > 0) {
-    lines.push('', '<details><summary>Not reviewed</summary>', '');
-    for (const item of incomplete.slice(0, MAX_DETAILS)) {
-      const why = [item.classification, item.reason].filter(Boolean).join(': ');
-      lines.push(`- \`${safeInline(item.path)}\`${why ? ` — ${safeMarkdown(why)}` : ''}`);
+    if (quick) lines.push('**Quick review** · Changed hunks and prepared evidence. Request `/review deep` for a full investigation.', '');
+    if (context.OCR_REVIEW_MODE === 'scoped' && /^[1-9][0-9]*$/.test(context.OCR_SCOPED_PATHS)) {
+      lines.push(`**Incremental update** · ${context.OCR_SCOPED_PATHS} unchanged path(s) outside this review. Earlier findings on those paths remain unassessed.`, '');
     }
-    if (incomplete.length > MAX_DETAILS) lines.push(`- …and ${incomplete.length - MAX_DETAILS} more`);
-    lines.push('', '</details>');
-  }
-  const warnings = [...notices.filter(w => !['quick_review', 'investigation_needed'].includes(w?.type)), ...publicationWarnings];
-  if (warnings.length > 0) {
-    lines.push('', '<details><summary>Reviewer warnings</summary>', '');
-    for (const warning of warnings.slice(0, MAX_DETAILS)) {
-      const where = warning.file ? `\`${safeInline(warning.file)}\` — ` : '';
-      const message = warning.code === 'review_execution_failed'
-        ? 'Review execution failed; retained logs are available to the operator.'
-        : warning.message || 'unknown warning';
-      lines.push(`- ${where}${safeMarkdown(message)}`);
+    if (unavailableFilters(data).length) {
+      lines.push('Finding validation was unavailable. Affected candidates were withheld from publication.', '');
     }
-    if (warnings.length > MAX_DETAILS) lines.push(`- …and ${warnings.length - MAX_DETAILS} more`);
-    lines.push('', '</details>');
+    if (style === 'extended') {
+      lines.push(...identityLines(context), '', statusLine, coverageLine, filesLine, '',
+        `Reviewed ${files.completed} file(s): **${count}** finding(s).`,
+        `${posted} inline + ${suppressed} already reported + ${deferred.length} summary-only + ${failed.length} unplaced = ${count} admitted.`,
+        `Excluded: ${excluded} input finding(s). Duplicate input findings: ${duplicates}.`, '',
+        ...behaviorLines(data, context),
+        'Evidence: model analysis; execution not demonstrated. Tests/builds: no execution evidence provided.', '',
+        '| Severity | Findings |', '| --- | ---: |');
+    } else {
+      if (status === 'Failed') lines.push('Review could not complete.');
+      else if (status === 'Skipped') lines.push(`${SKIP_TEXT} — OCR selected no items.`);
+      else if (data.message) lines.push(safeMarkdown(data.message));
+      else lines.push(`Reviewed ${files.completed} file(s): **${count}** finding(s)`
+        + ` (${posted} inline${failed.length ? `, ${failed.length} in this summary` : ''}`
+        + `${deferred.length ? `, ${deferred.length} additional in this summary` : ''}).`);
+      lines.push('', statusLine, coverageLine, filesLine);
+    }
+    for (const severity of style === 'extended' ? ['critical', 'high', 'medium', 'low', 'unknown'] : []) {
+      const n = (admitted || []).filter((finding) => severity === 'unknown'
+        ? !severityRank(finding.severity) : String(finding.severity).toLowerCase() === severity).length;
+      lines.push(`| ${severity[0].toUpperCase()}${severity.slice(1)} | ${admitted ? n : '?'} |`);
+    }
+    if (style === 'extended') {
+      if (status === 'Skipped') lines.push('', `${SKIP_TEXT} — OCR selected no items; exclusion details may be unavailable.`);
+      else if (status === 'Failed') lines.push('', 'Review could not complete.');
+      else if (data.message) lines.push('', safeMarkdown(data.message));
+    }
+    if (data.llm?.model && status !== 'Skipped') {
+      const cached = Number(summary.cache_read_tokens || 0);
+      lines.push('', `<sub>model \`${safeInline(data.llm.model)}\` · ${safeInline(summary.total_tokens ?? '?')} tokens`
+        + `${cached ? ` (${safeInline(cached)} cached)` : ''} · ${safeInline(summary.elapsed ?? '?')}</sub>`);
+    }
+    if (incomplete.length > 0) {
+      lines.push('', '<details><summary>Not reviewed</summary>', '');
+      for (const item of incomplete.slice(0, MAX_DETAILS)) {
+        const why = [item.classification, item.reason].filter(Boolean).join(': ');
+        lines.push(`- \`${safeInline(item.path)}\`${why ? ` — ${safeMarkdown(why)}` : ''}`);
+      }
+      if (incomplete.length > MAX_DETAILS) lines.push(`- …and ${incomplete.length - MAX_DETAILS} more`);
+      lines.push('', '</details>');
+    }
+    const warnings = [...notices.filter(w => !['quick_review', 'investigation_needed'].includes(w?.type)), ...publicationWarnings];
+    if (warnings.length > 0) {
+      lines.push('', '<details><summary>Reviewer warnings</summary>', '');
+      for (const warning of warnings.slice(0, MAX_DETAILS)) {
+        const where = warning.file ? `\`${safeInline(warning.file)}\` — ` : '';
+        const message = warning.code === 'review_execution_failed'
+          ? 'Review execution failed; retained logs are available to the operator.'
+          : warning.message || 'unknown warning';
+        lines.push(`- ${where}${safeMarkdown(message)}`);
+      }
+      if (warnings.length > MAX_DETAILS) lines.push(`- …and ${warnings.length - MAX_DETAILS} more`);
+      lines.push('', '</details>');
+    }
   }
   if (failed.length > 0) {
     lines.push('', '<details><summary>Findings the reviewer could not place inline</summary>', '');

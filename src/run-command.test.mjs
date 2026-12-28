@@ -29,6 +29,32 @@ test('command boundary preserves arguments and exit status without a deadline', 
   assert.equal(r.status, 7); assert.equal(r.stdout, '$(must-not-execute)');
 });
 
+test('a budget beyond the timer limit lets a short command finish normally', () => {
+  const result = run([process.execPath, '-e', 'process.exitCode = 7'], {
+    OCR_JOB_DEADLINE_AT: String(Date.now() + 60000 + 2 ** 31 + 10000),
+  });
+  assert.equal(result.status, 7, result.stderr);
+  assert.doesNotMatch(result.stderr, /TimeoutOverflowWarning|budget exhausted/);
+});
+
+test('long budgets re-arm until the original publication reserve begins', () => {
+  for (const [elapsed, status] of [[999, 7], [1000, 124]]) {
+    const script = `
+      import { mock } from 'node:test';
+      const limit = 2 ** 31 - 1;
+      mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+      process.env.OCR_JOB_DEADLINE_AT = String(Date.now() + limit + 1000 + 60000);
+      process.argv.push(process.execPath, '-e', 'process.exitCode = 7');
+      await import(process.argv[1]);
+      mock.timers.tick(limit);
+      mock.timers.tick(${elapsed});
+    `;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, command],
+      { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, status, result.stderr);
+  }
+});
+
 test('expired or invalid budgets never start the command', () => {
   for (const value of [String(Date.now() + 59000), 'not-a-deadline']) {
     const r = run([process.execPath, '-e', 'console.log("must-not-start")'], { OCR_JOB_DEADLINE_AT: value });

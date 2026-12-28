@@ -357,7 +357,10 @@ test('legacy history escapes publisher prose once and preserves literal entity t
   state.comments.push({ ...owned, id: 51, node_id: 'legacy-51', path: A.path, line: 3,
     commit_id: '0'.repeat(40), body: commentBody(finding) });
   await publish([], { paths: [B.path] });
-  assert.match(state.reports[0].body, /a &lt; b &amp; c &gt; d and literal &amp;lt; plus &lt;script&gt;/);
+  const imported = stateOf(state).items[0].finding;
+  assert.equal(imported.content, finding.content);
+  assert.match(commentBody(imported), /a &lt; b &amp; c &gt; d and literal &amp;lt; plus &lt;script&gt;/);
+  assert.doesNotMatch(state.reports[0].body, /literal &amp;lt;/);
   assert.doesNotMatch(state.reports[0].body, /<script>/);
 });
 
@@ -415,7 +418,8 @@ test('untrusted finding IDs cannot create duplicate threads or resolve unrelated
     assert.equal(stateOf(state).items.find(i => i.id === b).state, 'open');
     assert.equal(parseCheckpoint(state.reports[0].body).head, '1'.repeat(40));
     assert.ok(state.comments.find(c => c.path === A.path).body.includes(A.content));
-    assert.match(state.reports[0].body, /reads the parent directory/);
+    assert.match(state.reports[0].body, /Inline publication incomplete/);
+    assert.doesNotMatch(state.reports[0].body, /Finding history/);
   }
   assert.match(state.reports[0].body, /another cause/);
   await publish([{ ...A, existing_code: 'save(path)', content: 'Distinct write failure' }], { sequence: ++sequence, env });
@@ -433,4 +437,46 @@ test('legacy import separates raw suggestion code from encoded prose and publish
   assert.equal(imported.suggestion_code, finding.suggestion_code);
   assert.ok(commentBody(imported).includes(finding.suggestion_code));
   assert.ok(state.comments[0].body.includes(finding.suggestion_code));
+});
+
+test('private history migrates in place, survives cleanup, and never hides a recurrence', async t => {
+  const { publish, state, dir } = await scenario(t);
+  const env = { OCR_LIFECYCLE_DIR: dir };
+  await publish([A]);
+  const original = state.reports[0].id;
+  await publish([], { sequence: 2, env });
+  const body = state.reports[0].body;
+  assert.equal(state.reports[0].id, original);
+  assert.match(body, /No open findings/);
+  assert.doesNotMatch(body, /Finding history|resolved by review|ocr-lifecycle:v1|parent directory|Severity|Tokens/);
+  assert.match(body, /ocr-lifecycle:v2 sha256=[a-f0-9]{64}/);
+  const ledger = readLifecycle(body, { repo: 'o/r', pr: 1 }, dir);
+  assert.equal(ledger.items[0].state, 'resolved');
+  assert.equal(state.comments[0].body.includes('Resolved by'), false);
+  state.comments.length = 0;
+  await publish([A], { sequence: 3, env });
+  assert.equal(state.comments.length, 1);
+  const updated = readLifecycle(state.reports[0].body, { repo: 'o/r', pr: 1 }, dir);
+  assert.equal(updated.items[0].id, ledger.items[0].id);
+  assert.equal(updated.items[0].reopened, 1);
+  assert.notEqual(updated.items[0].comment.id, ledger.items[0].comment.id);
+  assert.match(state.reports[0].body, /1 open finding/);
+  assert.throws(() => readLifecycle(state.reports[0].body, { repo: 'o/r', pr: 2 }, dir), { code: 'lifecycle_scope_mismatch' });
+  assert.throws(() => readLifecycle(state.reports[0].body, { repo: 'o/r', pr: 1 }, ''), { code: 'invalid_lifecycle_payload' });
+  const ref = /sha256=([a-f0-9]{64})/.exec(state.reports[0].body)[1];
+  fs.writeFileSync(path.join(dir, ref), 'damaged');
+  const before = structuredClone(state.reports);
+  await publish([], { sequence: 4, env, rejected: true });
+  assert.deepEqual(state.reports, before);
+});
+
+test('extended legacy evidence and suggestions stay separate from prose', async t => {
+  const { publish, state } = await scenario(t);
+  const f = { ...A, existing_code: 'if (a < b && c > d) return "```";', suggestion_code: 'return "&lt;";' };
+  state.comments.push({ ...owned, id: 51, path: A.path, line: 3, body: commentBody(f, { style: 'extended' }) });
+  await publish([], { paths: [B.path] });
+  const imported = stateOf(state).items[0].finding;
+  assert.equal(imported.content, f.content);
+  assert.equal(imported.existing_code, f.existing_code);
+  assert.equal(imported.suggestion_code, f.suggestion_code);
 });

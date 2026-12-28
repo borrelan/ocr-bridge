@@ -10,6 +10,15 @@ spec.loader.exec_module(publication)
 
 
 class PublicationTests(unittest.TestCase):
+    def test_sentence_period_ends_an_address_but_numeric_components_continue_it(self):
+        address = b".".join((b"192", b"168", b"9", b"23"))
+        for ending in (b".", b". Next sentence.", b".\n"):
+            with self.subTest(ending=ending):
+                self.assertIn("private network address", publication.issues("README.md", b"Connect to " + address + ending))
+        for sequence in (address + b".5", b"1." + address + b".", address + b"0a"):
+            with self.subTest(sequence=sequence):
+                self.assertEqual(publication.issues("README.md", sequence), [])
+
     def test_generic_examples_and_loopback_are_allowed(self):
         self.assertEqual(publication.issues(".env.example", b"URL=https://example.com\nHOST=127.0.0.1\n"), [])
 

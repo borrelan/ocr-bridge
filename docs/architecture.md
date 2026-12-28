@@ -207,7 +207,11 @@ Mirrors PR-Agent so both can be compared:
   (`OCR_DEMOTE_UNQUOTED_IMPORTANT`). See the README.
 - **Outdated threads (GitHub).** `OCR_RESOLVE_OUTDATED=true` resolves the
   bot's own eligible threads. Single-worker Docker uses the published ledger
-  after success and a separate receiver credential. `report` previews only.
+  after success and a separate receiver credential. The worker saves private
+  snapshots before publishing their digest. This keeps finding text out of
+  public metadata while preserving recovery across failed writes. The receiver
+  checks the current head and unresolved discussion before removing a resolved
+  bot root with no replies. `report` previews only.
 - **Summary.** One sticky comment with `<!-- ocr-summary -->`, updated in place;
   findings that cannot be anchored inline are listed there, and so are the
   files a partial run did not review (`manifest.coverage.failed`, with the

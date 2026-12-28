@@ -2,6 +2,7 @@
 // The receiver owns job construction, credentials, posting policy and image.
 import { reportStatus, reviewCoverage } from './review-coverage.mjs';
 import { checkpointPolicy } from './review-context.mjs';
+import { lifecycleLeaf } from './review-lifecycle.mjs';
 import { reviewDepth } from './comment-identity.mjs';
 import { collectForWorker, cleanupCollection } from './source-collection.mjs';
 import fs from 'node:fs/promises';
@@ -20,7 +21,7 @@ const META_LIMIT = 128 * 1024;
 const SECRET = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIALS?|API_KEY|ACCESS_KEY)(?:$|_)/i;
 const FIXED = { HOME: '/tmp/ocr-home', OCR_HOME: '/tmp/ocr-home', OCR_TMPDIR: '/tmp',
   TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '', OCR_JOB_NAME: '', OCR_JOB_STARTED_AT: '',
-  OCR_PRIVATE_BASELINE: '', OCR_PROTECTED_BASELINE: '', OCR_RESUME_SESSION: '', OCR_REVISION_HEAD: '', OCR_PRIOR_SESSION: '', OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '', OCR_COLLECTION_DIR: '', OCR_ANALYSIS_IMAGE: '' };
+  OCR_PRIVATE_BASELINE: '', OCR_PROTECTED_BASELINE: '', OCR_RESUME_SESSION: '', OCR_REVISION_HEAD: '', OCR_PRIOR_SESSION: '', OCR_PUBLICATION_SERIALIZED: '', OCR_LIFECYCLE_DIR: '', OCR_GIT_CACHE_DIR: '', OCR_COLLECTION_DIR: '', OCR_ANALYSIS_IMAGE: '' };
 const plain = v => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 const validJobName = name => typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(name);
 const validRef = v => typeof v === 'string' && v.length > 0 && v.length <= 1024
@@ -917,6 +918,11 @@ export class LocalRunner {
           '--mount', `type=bind,source=${path.join(this.realRoot, 'workspaces', record.job.name)},target=/workspace`,
           '--mount', `type=bind,source=${path.join(this.realRoot, 'tmp', record.job.name)},target=/tmp`, '--env-file', '/dev/stdin'];
         args.push('--mount', `type=bind,source=${cache},target=${cache}`);
+        if (this.maxRunning === 1 && jobProvider(record.job) === 'github') {
+          const dir = await this._directory(lifecycleLeaf(record.job.repo, record.job.pr), true);
+          publicEnv.OCR_LIFECYCLE_DIR = '/ocr-findings';
+          args.push('--mount', 'type=bind,source=' + dir + ',target=/ocr-findings');
+        }
         for (const [key, value] of Object.entries(publicEnv)) args.push('--env', key + '=' + value);
         if (this.analysisImage) {
           const output = await this._directory('results/' + record.job.name + '/collection', true);

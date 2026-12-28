@@ -151,3 +151,34 @@ test('legacy outdated synchronization needs no head contract or extra queries', 
   assert.equal(calls.length, 2);
   assert.equal(calls[1].variables.id, 'legacy-outdated');
 });
+
+test('cleanup rechecks the head and deletes only the exact resolved bot receipt without replies', async t => {
+  const marker = 'd'.repeat(64);
+  const root = { databaseId: 1, author, body: '<!-- ocr-issue: ' + marker + ' -->' };
+  const deletes = [];
+  let current = root, replied = false, head = options.expectedHead;
+  t.mock.method(globalThis, 'fetch', async (url, request) => {
+    if (request.method === 'DELETE') {
+      deletes.push(url);
+      return new Response(null, { status: 204 });
+    }
+    const { query } = JSON.parse(request.body);
+    const comments = { nodes: [current], pageInfo: { hasNextPage: replied } };
+    const node = thread('old', 1, { isResolved: true, comments });
+    return Response.json({ data: { node, repository: { pullRequest: {
+      headRefOid: query.includes('node(id:') ? head : options.expectedHead,
+      reviewThreads: { nodes: [thread('old', 1, { isResolved: true })], pageInfo: { hasNextPage: false } },
+    } } } });
+  });
+  const run = () => resolveOutdated({ ...options, installationWrite: true,
+    cleanup: { api: 'https://example.test', receipts: new Map([[1, marker]]) } });
+  replied = true; await run(); replied = false;
+  current = { ...root, author: { login: 'human', __typename: 'User' } }; await run();
+  current = { ...root, body: 'other' }; await run();
+  current = root; head = 'b'.repeat(40);
+  await assert.rejects(run(), { code: 'stale_head' });
+  assert.deepEqual(deletes, []);
+  head = options.expectedHead;
+  assert.equal((await run()).removed, 1);
+  assert.deepEqual(deletes, ['https://example.test/repos/o/r/pulls/comments/1']);
+});

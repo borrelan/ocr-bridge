@@ -1,6 +1,8 @@
-// Pure, scoped lifecycle metadata. The caller owns App authentication, coverage
+// Scoped lifecycle metadata and private snapshots. The caller owns App authentication, coverage
 // admission, transport receipts, and publishing/published intent persistence.
-import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
 /** @typedef {{path:string,start_line?:number,end_line?:number,severity?:string,category?:string,
@@ -137,9 +139,23 @@ export function legacyFingerprint(finding) {
   }, 'invalid_lifecycle_input');
 }
 
+export const lifecycleLeaf = (repo, pr) => 'state/findings-' + hash(JSON.stringify([repo.toLowerCase(), Number(pr)]));
+
+function readSnapshot(dir, digest) {
+  requireValue(dir && path.isAbsolute(dir), 'invalid_lifecycle_payload');
+  const fd = fs.openSync(path.join(dir, digest), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    requireValue(stat.isFile() && stat.size <= MAX_JSON_BYTES, 'invalid_lifecycle_payload');
+    const bytes = Buffer.alloc(stat.size);
+    requireValue(fs.readSync(fd, bytes) === bytes.length && hash(bytes) === digest, 'invalid_lifecycle_payload');
+    return JSON.parse(bytes.toString('utf8'));
+  } finally { fs.closeSync(fd); }
+}
+
 /** Parse only caller-authenticated summary text; this function does not grant App ownership.
  * @param {string} body @param {{repo:string,pr:number}} scope @returns {LifecycleLedger|null} */
-export function readLifecycle(body, scope) {
+export function readLifecycle(body, scope, dir = process.env.OCR_LIFECYCLE_DIR) {
   return protectedCall(() => {
     requireValue(typeof body === 'string' && scopeValid(scope), 'invalid_lifecycle_input');
     const mentions = [...body.matchAll(/<!--\s*ocr-lifecycle\b/gi)];
@@ -148,6 +164,13 @@ export function readLifecycle(body, scope) {
     const line = body.split(/\r?\n/).find(value => /<!--\s*ocr-lifecycle\b/i.test(value));
     requireValue(line.length <= MAX_MARKER_CHARS, 'lifecycle_too_large');
     const version = /<!-- ocr-lifecycle:(v[^\s]+) /.exec(line)?.[1];
+    const ref = /^<!-- ocr-lifecycle:v2 sha256=([a-f0-9]{64}) -->$/.exec(line);
+    if (ref) {
+      const ledger = readSnapshot(dir, ref[1]);
+      validateLedger(ledger);
+      requireValue(ledger.repo === scope.repo && ledger.pr === scope.pr, 'lifecycle_scope_mismatch');
+      return ledger;
+    }
     if (version && version !== 'v1') fail('unsupported_lifecycle_version');
     const match = /^<!-- ocr-lifecycle:v1 ([A-Za-z0-9_-]+) -->$/.exec(line);
     requireValue(match, 'invalid_lifecycle_marker');
@@ -169,11 +192,29 @@ export function readLifecycle(body, scope) {
 }
 
 /** @param {LifecycleLedger} ledger @returns {string} */
-export function encodeLifecycle(ledger) {
+export function encodeLifecycle(ledger, dir = process.env.OCR_LIFECYCLE_DIR) {
   return protectedCall(() => {
     validateLedger(ledger);
     const json = Buffer.from(JSON.stringify(ledger), 'utf8');
     requireValue(json.length <= MAX_JSON_BYTES, 'lifecycle_too_large');
+    if (dir) {
+      requireValue(path.isAbsolute(dir), 'invalid_lifecycle_input');
+      const digest = hash(json);
+      const tmp = path.join(dir, randomUUID());
+      const fd = fs.openSync(tmp, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, json);
+        fs.fsyncSync(fd);
+        fs.renameSync(tmp, path.join(dir, digest));
+      } finally {
+        fs.closeSync(fd);
+        fs.rmSync(tmp, { force: true });
+      }
+      const parent = fs.openSync(dir, 'r');
+      try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+      readSnapshot(dir, digest);
+      return '<!-- ocr-lifecycle:v2 sha256=' + digest + ' -->';
+    }
     const marker = '<!-- ocr-lifecycle:v1 ' + deflateRawSync(json).toString('base64url') + ' -->';
     requireValue(marker.length <= MAX_MARKER_CHARS, 'lifecycle_too_large');
     return marker;
@@ -239,6 +280,11 @@ function importLegacy(ledger, comments, context, warn) {
       if (suggestion) {
         finding.suggestion_code = suggestion[2];
         prose = prose.slice(0, suggestion.index);
+      }
+      const evidence = extended && /\n\n\*\*Code evidence\*\*\n\n(`{3,})\n([\s\S]*)\n\1$/.exec(prose);
+      if (evidence) {
+        finding.existing_code = evidence[2];
+        prose = prose.slice(0, evidence.index);
       }
       finding.content = prose.replace(/&lt;|&gt;|&amp;|<|>/g, token =>
         ({ '&lt;': '<', '&gt;': '>', '&amp;': '&', '<': '&lt;', '>': '&gt;' })[token]);

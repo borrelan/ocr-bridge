@@ -308,8 +308,10 @@ For single-worker Docker lifecycle reviews, the receiver checks the published
 ledger and current head before syncing bot-only threads. Enable Contents write
 on the GitHub App and approve the installation change for this mode. The
 receiver requests that permission only for thread synchronization. Checkout,
-worker and refresh credentials request Contents read. Human replies and
-human resolutions remain protected. Check receiver logs for API failures.
+worker and refresh credentials request Contents read. Resolved OCR roots without
+replies are removed after confirmation. Human discussions are preserved.
+The sticky report shows current results. Back up the PR-specific snapshots
+under the runner's state directory with the rest of its data.
 Gitea has no thread-resolution API, so the setting does nothing there.
 
 ## Why reviews don't converge

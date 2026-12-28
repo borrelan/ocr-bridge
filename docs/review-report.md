@@ -226,12 +226,14 @@ body: the full report stays in its original sticky comment. GitHub cannot add ne
 threads to a submitted review or move an existing comment's anchor. A moved finding
 therefore keeps its thread and gains a link to its latest reviewed source location.
 
-The report records new, open, updated, resolved, reopened and not-rechecked
-findings. Resolution means a finding was absent from a complete full review that
+The sticky summary shows current results. Successful serialized Docker reviews
+show the remaining count, scope and reviewed commit. Unplaced findings and
+outstanding findings without threads remain visible. Internal history records
+new, open, updated, resolved, reopened and not-rechecked findings. Resolution means a finding was absent from a complete full review that
 covered its file under the same base and review policy. It does not claim execution
 of a fix. Scoped runs require the full merge-base comparison for each reassessed path. Partial, delta-only, failed, waived, excluded or unassessed work cannot
 clear historical findings merely by omitting them. A recurrence reuses the original
-logical identity and thread. Replaying the same run does not count another recurrence.
+logical identity and creates a fresh anchor if cleanup removed the thread. Replaying the same run does not count another recurrence.
 
 Line and severity changes preserve identity. For changed explanations, native
 review receives the relevant historical IDs in file-specific rules. It can return
@@ -247,8 +249,13 @@ include/exclude settings. It adds only the relevant file's prior findings. A pol
 hash is captured before adding history, so each new history snapshot does not
 pretend that the substantive review policy changed.
 
-The owned sticky contains a versioned, scoped, compressed `ocr-lifecycle:v1`
-ledger. Inline `ocr-issue` markers are delivery receipts. Publication intent is
+The serialized GitHub worker mounts only its repository and PR's findings
+directory under the runner's durable state root. Each publication writes and
+syncs a content-addressed snapshot before linking it from the owned sticky
+with an `ocr-lifecycle:v2` digest. Preserve this directory across upgrades
+and backups. Missing, damaged or mismatched snapshots block publication.
+The first update migrates an existing embedded v1 ledger. Upgrade the
+receiver and worker together before writing v2. Inline `ocr-issue` markers are delivery receipts. Publication intent is
 saved before creating comments; uncertain creates are recovered by inspecting
 owned receipts, not blindly replayed. Corrupt or foreign-scope history is refused
 rather than silently reset. Complete discovery, current-head checks and the
@@ -266,8 +273,10 @@ conditional HTTP headers are not presented as a concurrency lock.
 Finding history and GitHub's conversation state are separate. With
 `OCR_RESOLVE_OUTDATED=off`, remote conversation resolution remains untouched.
 Explicit `report` only previews eligible actions. Explicit `true` may synchronize
-qualified, fully bot-owned threads; human discussion and human-resolved threads
-are protected. A reopened logical finding remains visible in the report even
+qualified bot-owned threads. After confirmed publication the receiver removes
+resolved single-comment roots only after checking the current PR head, thread,
+bot author, exact receipt and absence of replies again. It preserves discussion
+and never automatically reopens a human resolution. A reopened logical finding remains visible in the report even
 when automatic conversation changes are disabled. Single-worker Docker checks
 the published generation, head and depth checkpoint before requesting a
 repository-scoped installation token with Contents write in the receiver.

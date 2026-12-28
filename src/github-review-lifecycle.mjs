@@ -41,7 +41,7 @@ export async function discoverHistory(api, token, repo, pr, ownership = process.
     && String(c.body || '').split(/\r?\n/).includes(SUMMARY));
   // Validate every owned candidate, including malformed or future metadata;
   // an older legacy summary must not hide a damaged authoritative ledger.
-  const candidates = reports.map(sticky => ({ sticky, ledger: readLifecycle(sticky.body, { repo, pr }) }));
+  const candidates = reports.map(sticky => ({ sticky, ledger: readLifecycle(sticky.body, { repo, pr }, ownership.OCR_LIFECYCLE_DIR) }));
   const modern = candidates.filter(candidate => candidate.ledger);
   if (modern.length > 1) throw fault('multiple_ledgers');
   const chosen = modern[0] || candidates.sort((a, b) => a.sticky.id - b.sticky.id)[0];
@@ -93,6 +93,15 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
   let comments = roots(await githubComments(api, token, `/repos/${repo}/pulls/${pr}/comments`));
   let receipts = receiptIndex(comments);
   if (!history.ledger && receipts.size) throw fault('lifecycle_history_missing');
+  // A resolved root can be removed after publication. A recurrence then
+  // needs a fresh anchor, while a missing live receipt remains an error.
+  const present = new Set(comments.map(c => c.id));
+  for (const item of history.ledger?.items || []) {
+    if (item.state === 'resolved' && item.comment && !present.has(item.comment.id)) {
+      item.comment = null;
+      item.delivery = 'none';
+    }
+  }
   const coverage = reviewCoverage(data);
   const { repo: scopeRepo, pr: scopePr, head, base, runId, startedAt, policySha } = context;
   const plan = planLifecycle({ previous: history.ledger, findings: findings.admitted,
@@ -111,9 +120,8 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
   let posted = 0, updated = 0, suppressed = 0;
   const current = new Set(plan.observations.map(o => o.id));
   const inlineBody = entry => {
-    const state = entry.state === 'resolved' ? 'Resolved by complete review'
-      : entry.change === 'reopened' ? 'Reopened' : 'Open';
-    const observed = entry.state === 'resolved' ? entry.resolvedAt : entry.lastSeen;
+    const state = entry.change === 'reopened' ? 'Reopened' : 'Open';
+    const observed = entry.lastSeen;
     return `${format.finding(entry.finding)}\n\n**Finding status: ${state}.**`
       + ` Last assessed at \`${safe(observed || 'unknown')}\`.`
       + `\nLatest reviewed location (original thread anchor retained): [\`${safe(entry.finding.path)}:${safe(entry.finding.end_line ?? entry.finding.start_line ?? '?')}\`](${sourceLink(context, entry.finding)}).`
@@ -132,36 +140,23 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
     }
   };
   reconcileReceipts();
-  const cumulative = () => {
-    const counts = Object.fromEntries(['new', 'updated', 'reopened', 'resolved', 'not-rechecked'].map(k => [k, 0]));
-    for (const entry of ledger.items) if (Object.hasOwn(counts, entry.change)) counts[entry.change]++;
-    const lines = ['', '#### Finding history', '',
-      `${ledger.items.filter(x => x.state === 'open').length} open · ${ledger.items.filter(x => x.state === 'resolved').length} resolved by review`,
-      `${counts.new} new · ${counts.updated} updated · ${counts.reopened} reopened · ${counts['not-rechecked']} not rechecked.`, '',
-      'Resolved means no longer reported in a complete full review of that file under the same review policy; it is not executed fix verification.', '',
-      '| Finding | Status | Last observed |', '| --- | --- | --- |'];
-    for (const entry of ledger.items) {
-      const link = entry.comment ? `/${repo}/pull/${pr}#discussion_r${entry.comment.id}` : sourceLink(context, entry.finding);
-      const label = `${safe(entry.finding.path)}:${safe(entry.finding.end_line ?? entry.finding.start_line ?? '?')}`;
-      lines.push(`| [\`${label}\`](${link}) · ${safe(entry.finding.content || entry.finding.message || '').slice(0, 240)} | ${safe(entry.change)}${entry.change === 'not-rechecked' ? ' (previously ' + entry.state + ')' : ''} | \`${safe(entry.lastSeen || 'unknown').slice(0, 12)}\` |`);
-    }
-    const historical = ledger.items.filter(entry => !entry.comment && !current.has(entry.id));
-    if (historical.length) {
-      lines.push('', '<details><summary>Earlier findings retained without an inline thread</summary>', '');
-      for (const entry of historical) lines.push(`##### \`${safe(entry.finding.path)}\` · ${safe(entry.change)}`, '', format.finding(entry.finding), '');
-      lines.push('</details>');
+  const outstanding = () => {
+    const lines = [];
+    for (const item of ledger.items) {
+      if (item.state !== 'open' || item.comment || current.has(item.id)) continue;
+      lines.push('', `#### \`${safe(item.finding.path)}\``, '', format.finding(item.finding));
     }
     return lines.join('\n');
   };
   const render = final => {
     ledger.phase = final && !failed.length && !warnings.length ? 'published' : 'publishing';
     const operational = final ? warnings : [...warnings, { code: 'publication_in_progress', message: 'Finding updates are being reconciled; this publication is not complete.' }];
-    const body = format.summary({ data, admitted: findings.admitted, posted, total: findings.admitted.length,
+    const body = format.summary({ data, open: ledger.items.filter(item => item.state === 'open').length, admitted: findings.admitted, posted, total: findings.admitted.length,
       suppressed, excluded: findings.excluded, duplicates: findings.duplicates, failed,
       deferred: findings.deferred, checkpoint: final && !failed.length && !warnings.length ? checkpoint : null,
       retainedCheckpoint: priorCheckpoint, retainedDeepCheckpoint: parseCheckpoint(history.sticky?.body, 'deep'),
       round, nitsSummaryOnly, context: format.context, publicationWarnings: operational, style })
-      + cumulative() + '\n\n' + encodeLifecycle(ledger);
+      + outstanding() + '\n\n' + encodeLifecycle(ledger);
     if (body.length > 65536) throw fault('report_exceeds_github_limit');
     return body;
   };
@@ -191,7 +186,7 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
   await save(false);
   for (const entry of ledger.items) {
     const existing = receipts.get(entry.id) || (entry.comment && comments.find(c => c.id === entry.comment.id));
-    if (!existing || !(current.has(entry.id) || entry.change === 'resolved')) continue;
+    if (!existing || !current.has(entry.id)) continue;
     if (current.has(entry.id) && selectedIds.has(entry.id)) suppressed++;
     const body = inlineBody(entry);
     if (body === existing.body) continue;

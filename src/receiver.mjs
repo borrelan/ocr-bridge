@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { KubernetesRunner, buildKubernetesJob, kubernetesJobName } from './kubernetes-runner.mjs';
 import { reviewDepth, ownedGithubComment, parseCheckpoint } from './comment-identity.mjs';
+import { lifecycleLeaf } from './review-lifecycle.mjs';
 import { discoverHistory } from './github-review-lifecycle.mjs';
 import { resolveOutdated } from './review-threads.mjs';
 import { providerPullRequestState } from './review-api.mjs';
@@ -840,21 +841,24 @@ export async function syncPublishedThreads(job, startedAt, cfg = config()) {
   const {repo, pr, head} = job;
   const read = await installationToken(repo, cfg);
   const { ledger, sticky } = await discoverHistory(cfg.gh, read, repo, pr,
-    { OCR_GITHUB_APP_ID: String(cfg.appId), OCR_BOT_LOGIN: cfg.botLogin });
+    { OCR_GITHUB_APP_ID: String(cfg.appId), OCR_BOT_LOGIN: cfg.botLogin,
+      OCR_LIFECYCLE_DIR: cfg.root && cfg.root + '/' + lifecycleLeaf(repo, pr) });
   if (ledger?.phase !== 'published' || ledger.run.head !== head || ledger.run.startedAt !== startedAt) return;
   const depth = reviewDepth(job, process.env.OCR_REVIEW_DEPTH);
   const marker = parseCheckpoint(sticky.body, depth);
   if (!marker?.policy || marker.head !== head || marker.base !== ledger.run.base) return;
-  const resolvedCommentIds = new Set(), reopenedCommentIds = new Set();
+  const receipts = new Map(), reopenedCommentIds = new Set();
   for (const item of ledger.items) {
     if (!item.comment) continue;
-    if (item.state === 'resolved') resolvedCommentIds.add(item.comment.id);
+    if (item.state === 'resolved') receipts.set(item.comment.id, item.id);
     else if (item.reopened > 0) reopenedCommentIds.add(item.comment.id);
   }
-  if (!resolvedCommentIds.size && !reopenedCommentIds.size) return;
+  if (!receipts.size && !reopenedCommentIds.size) return;
   const token = await installationToken(repo, cfg, true);
   const result = await resolveOutdated({ provider: 'github', token, repo, pr, expectedHead: head,
-    botLogin: sticky.user.login, mode: 'true', installationWrite: true, findings: [], resolvedCommentIds, reopenedCommentIds });
+    botLogin: sticky.user.login, mode: 'true', installationWrite: true, findings: [],
+    resolvedCommentIds: new Set(receipts.keys()), reopenedCommentIds,
+    cleanup: sticky.body.includes('<!-- ocr-lifecycle:v2 ') ? { api: cfg.gh, receipts } : undefined });
   log('GitHub thread synchronization', repo, pr, result);
   return result;
 }

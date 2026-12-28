@@ -339,7 +339,9 @@ test('private stdin credentials, multiline public env, hardened mounts and redac
   assert.ok(args.includes('OCR_HOME=/tmp/ocr-home'));
   assert.ok(args.includes('OCR_BACKGROUND=Title\n\nBody'));
   const mounts = args.filter((v, i) => args[i - 1] === '--mount');
-  assert.equal(mounts.length, 3);
+  assert.equal(mounts.length, 4);
+  assert.ok(args.includes('OCR_LIFECYCLE_DIR=/ocr-findings'));
+  assert.ok(mounts.some(m => m.includes(f.root + '/state/findings-') && m.endsWith(',target=/ocr-findings')));
   assert.ok(mounts.some(v => v.includes(path.join(f.root, 'workspaces/ocr-secure')) && v.includes('target=/workspace')));
   assert.ok(mounts.some(v => v.includes(path.join(f.root, 'tmp/ocr-secure')) && v.includes('target=/tmp')));
   const cache = args.find(v => v.startsWith('OCR_GIT_CACHE_DIR=')).slice('OCR_GIT_CACHE_DIR='.length);

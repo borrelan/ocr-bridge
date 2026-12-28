@@ -1,3 +1,5 @@
+import { apiRequest } from './review-api.mjs';
+
 const interval = (comment) => {
   const start = Number(comment.start_line ?? comment.line);
   const end = Number(comment.line ?? comment.start_line);
@@ -24,7 +26,7 @@ const sameLogin = (a, b) => {
 };
 
 export async function resolveOutdated({ provider, token, repo, pr, findings, botLogin, mode,
-  resolvedCommentIds, reopenedCommentIds, expectedHead, installationWrite = false }) {
+  resolvedCommentIds, reopenedCommentIds, expectedHead, installationWrite = false, cleanup }) {
   const result = { resolved: 0, wouldResolve: 0, skipped: 0 };
   const lifecycle = resolvedCommentIds instanceof Set || reopenedCommentIds instanceof Set;
   if (lifecycle) Object.assign(result, { reopened: 0, wouldReopen: 0 });
@@ -106,6 +108,28 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
   // describe no user permission. For the receiver's scoped token only, let
   // GitHub authorize the mutation and require its confirmed state.
   const installation = lifecycle && installationWrite && mode === 'true';
+  const removeRoot = async (thread, id, key) => {
+    const data = await gql(`query($owner: String!, $name: String!, $num: Int!, $id: ID!) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $num) { headRefOid } }
+      node(id: $id) { ... on PullRequestReviewThread {
+        id isResolved comments(first: 1) {
+          nodes { databaseId body author { login __typename } }
+          pageInfo { hasNextPage }
+        }
+      } }
+    }`, { owner, name, num: Number(pr), id: thread.id });
+    headMatches(data);
+    const fresh = data?.node, root = fresh?.comments?.nodes?.[0];
+    if (fresh?.id !== thread.id || fresh.isResolved !== true || fresh.comments?.pageInfo?.hasNextPage !== false
+        || fresh.comments.nodes?.length !== 1 || root?.databaseId !== id || root.author?.__typename !== 'Bot'
+        || !sameLogin(root.author.login, botLogin) || !root.body?.split(/\r?\n/).includes(`<!-- ocr-issue: ${key} -->`)) {
+      result.skipped++;
+      return;
+    }
+    await apiRequest(cleanup.api, 'github', token, `/repos/${repo}/pulls/comments/${id}`,
+      { method: 'DELETE', redirect: 'error', signal: AbortSignal.timeout(15000) });
+    result.removed = (result.removed || 0) + 1;
+  };
   for (const thread of threads) {
     const nodeIds = (thread.comments?.nodes || []).map(comment => comment.databaseId);
     const reopen = lifecycle && thread.isResolved && nodeIds.some(id => reopenedCommentIds?.has(id))
@@ -113,7 +137,10 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
       && sameLogin(thread.resolvedBy.login, botLogin);
     const resolve = lifecycle ? thread.isResolved === false && (installation || thread.viewerCanResolve === true)
       && nodeIds.some(id => resolvedCommentIds?.has(id)) : !thread.isResolved && thread.isOutdated;
-    if (!reopen && !resolve) continue;
+    const rootId = nodeIds[0];
+    const key = installation && nodeIds.length === 1 && resolvedCommentIds?.has(rootId)
+      && cleanup?.receipts.get(rootId);
+    if (!reopen && !resolve && !(key && thread.isResolved)) continue;
     const authors = (thread.comments?.nodes || []).map((comment) => comment.author);
     const ours = thread.comments?.pageInfo?.hasNextPage === false && authors.length > 0
       && authors.every((author) => author?.__typename === 'Bot' && sameLogin(author.login, botLogin));
@@ -124,6 +151,10 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
     if (mode === 'report') {
       if (reopen) result.wouldReopen += 1; else result.wouldResolve += 1;
       console.error(`resolve_outdated: would resolve thread ${thread.id}`);
+      continue;
+    }
+    if (key && thread.isResolved) {
+      await removeRoot(thread, rootId, key);
       continue;
     }
     // A push invalidates absence evidence. Check outside the per-thread error
@@ -137,6 +168,7 @@ export async function resolveOutdated({ provider, token, repo, pr, findings, bot
       );
       if (lifecycle && data?.[mutation]?.thread?.isResolved !== !reopen) throw new Error('Thread state was not confirmed.');
       if (reopen) result.reopened += 1; else result.resolved += 1;
+      if (key && resolve) await removeRoot(thread, rootId, key);
     } catch (error) {
       if (installation || error.code === 'credential_refresh_failed') throw error;
       console.error('resolve_outdated: thread could not be resolved.');
