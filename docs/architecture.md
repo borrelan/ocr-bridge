@@ -52,8 +52,20 @@ Only complete coverage of the original partition can reach publication.
 
 An abrupt kill may leave no manifest. An incompatible checkpoint, missing
 journal or changed analyzer image fails closed. A receiver crash with a live
-worker still reattaches to that same container. Close and supersession never
-request a checkpoint. Preparation has no native handoff.
+worker still reattaches to that same container. Closing a PR never requests a checkpoint.
+An automatic push may interrupt a managed quick worker through the same
+flush protocol. A superseded parent remains cancelled and cannot resume
+or publish its old head. The trusted runner can mount its journal, policy
+and analyzer evidence read-only for the same PR, provider, branch, cache
+and worker/analyzer images. The current worker checks ancestry, comparison
+base, settings, rules, analyzer configuration, documents and per-path
+signals. Impact selection uses the existing conservative import and symbol
+heuristics. Native OCR registers the entire current selection first and
+credits only matching settled clean fingerprints with matching repository,
+runtime and model. No path is excluded by this partial reuse mechanism.
+The Docker scheduler persists a 90-second quiet period per automatic head.
+Waiting consumes no worker slot and survives restart. Explicit commands
+do not wait for the quiet period. Preparation has no native handoff.
 A successor must match the effective review depth stored at launch. Legacy
 checkpoints come from quick mode only.
 

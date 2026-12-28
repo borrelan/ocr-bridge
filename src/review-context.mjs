@@ -60,7 +60,7 @@ function references(source) {
   return { names, declarations, imports };
 }
 
-export async function updateScope(base, previous, head) {
+export async function updateScope(base, previous, head, partial = false) {
   const delta = await changedSources(previous, head);
   if (!delta.size) return { mode: 'full' };
   const current = await changedSources(base, head);
@@ -78,6 +78,12 @@ export async function updateScope(base, previous, head) {
         || overlaps(prior.names, updated.declarations) || overlaps(updated.names, prior.declarations)) {
       related = true;
     } else exclude.push(file);
+  }
+  // An unfinished predecessor only offers candidates. Never narrow the
+  // current selection, even when every changed path is a new addition.
+  if (partial) {
+    if ([...delta.keys()].some(p => /(^|\/)(?:[.][^/]+|.*[.](?:json|ya?ml|toml|lock|mod|sum|proto|sql)|Makefile|Dockerfile)$/i.test(p))) return { mode: 'full' };
+    return { mode:'full', candidates:exclude };
   }
   // If a path was reverted, the full PR diff cannot represent the update.
   // Preserve its delta instead of claiming the missing file was reassessed.
@@ -270,4 +276,36 @@ export async function addReviewContext({ rulePath, repo, from, to, items, questi
     fail('review_context_write_failed');
   }
   return { policySha, contextualPaths: overrides.length };
+}
+
+// Bind the comparison and rules independently of the changing head. The
+// native reviewer still requires a settled manifest and identical patch.
+export async function revisionPaths(base, previous, head, before, after) {
+  if (before.base_sha !== base || before.head_sha !== previous || after.base_sha !== base || after.head_sha !== head
+      || before.policy_sha !== after.policy_sha || before.schema_version !== 2 || after.schema_version !== 2) return [];
+  await execute('git', ['merge-base','--is-ancestor',previous,head], {timeout:10000});
+  const signals = b => JSON.stringify([
+    (b.documents || []).map(d => [d.path,d.sha256]),
+    b.checks.map(c => [c.tool,c.version,c.category,c.scope,c.config_sha256,c.status,c.baseline?.state]),
+  ]);
+  if (!before.checks.length || signals(before) !== signals(after)) return [];
+  // Stable duplication leads can span many files. Invalidate both ends
+  // of a changed finding without discarding every unchanged observation.
+  const index = bundle => {
+    const byPath = new Map();
+    for (const [i,check] of bundle.checks.entries()) for (const finding of check.findings || []) {
+      const key = JSON.stringify([i,finding]);
+      for (const {path} of [finding,...(finding.related || [])]) {
+        if (!byPath.has(path)) byPath.set(path,[]);
+        byPath.get(path).push(key);
+      }
+    }
+    return byPath;
+  };
+  const prior = index(before), current = index(after);
+  const {candidates = []} = await updateScope(base,previous,head,true);
+  return candidates.filter(p => {
+    const a = prior.get(p) || [], b = current.get(p) || [];
+    return a.length === b.length && a.every((signal,i) => signal === b[i]);
+  });
 }

@@ -1289,3 +1289,69 @@ test('only successful jobs invoke receiver-side synchronization after durable cl
   assert.notEqual((await settled(f,bad.name)).status,'succeeded');
   assert.equal(seen.length,1);
 });
+
+test('quiet window coalesces automatic pushes across restart without holding the worker', async t => {
+  const f = await fixture(t);
+  let head = HEAD;
+  const cfg = {verifyHead:true, debounceMs:60000, checkJob: async () => ({state:'open',head})};
+  const old=f.make(cfg); await old.init();
+  await old.enqueue(job('ocr-burst-a'));
+  head='b'.repeat(40);
+  await old.enqueue(job('ocr-burst-b',{head}));
+  assert.equal((await f.read('ocr-burst-a')).reason,'pr_superseded');
+  const record=await f.read('ocr-burst-b');
+  assert.ok(record.notBefore > Date.now());
+  await old.close();
+  const next=f.make(cfg);await next.init();
+  assert.equal(next.workers.size,0);
+  await next.enqueue(job('ocr-urgent',{head,pr:8,env:[{name:'OCR_MANUAL_REVIEW',value:'true'}]}));
+  assert.equal((await settled(f,'ocr-urgent')).status,'succeeded');
+  assert.equal((await f.read('ocr-burst-b')).status,'queued');
+  assert.ok(await next.inFlight('owner/repo',7,head,{manual:true,provider:'github'}));
+  assert.equal((await settled(f,'ocr-burst-b')).status,'succeeded');
+  assert.equal((await f.events()).filter(e=>e.type==='create').length,2);
+  await next.close();
+});
+
+test('debounce wakes the newest automatic job once',async t=>{
+  const f=await fixture(t);
+  const runner=f.make({debounceMs:100,verifyHead:true,checkJob:async()=>({state:'open',head:HEAD})});
+  await runner.init();await runner.enqueue(job('ocr-wake'));
+  const done=await settled(f,'ocr-wake');
+  assert.ok(Date.parse(done.startedAt)>=done.notBefore);
+  await runner.close();
+});
+
+test('superseding a running review flushes its private journal for the new head only', async t=>{
+  const f=await fixture(t);
+  let head=HEAD;
+  const runner=f.make({image:'sha256:'+'1'.repeat(64),analysisImage:'sha256:'+'2'.repeat(64),verifyHead:true,
+    checkJob:async()=>({state:'open',head}), resolveEnv:async j=>({...credentials,OCR_REVIEW_DEPTH:'quick',
+      ...(j.head===HEAD?{FAKE_EXIT:'75',FAKE_HOLD_MS:'1200'}:{})})});
+  await runner.init();
+  const name='ocr-superseded-parent';
+  await runner.enqueue(job(name));
+  await until(async () => (await f.events()).some(e=>e.type==='running'));
+  const tmp=path.join(f.root,'tmp',name),id=randomUUID();
+  const dir=path.join(tmp,'ocr-home/.opencodereview/sessions/workspace-repo');
+  await fs.mkdir(dir,{recursive:true});
+  await fs.writeFile(path.join(dir,id+'.jsonl'),'journal');
+  await fs.writeFile(path.join(tmp,'result.json'),'partial');
+  await fs.writeFile(path.join(tmp,'review.session'),id);
+  await fs.writeFile(path.join(tmp,'revision.policy'),'a'.repeat(64));
+  await fs.writeFile(path.join(f.root,'results',name,'collection/evidence.json'),'old');
+  await fs.writeFile(path.join(tmp,'review.active'),'result');
+  head='b'.repeat(40);
+  await runner.enqueue(job('ocr-next-revision',{head}));
+  assert.equal(await fs.readFile(path.join(tmp,'review.stop'),'utf8'),'result');
+  assert.equal((await settled(f,'ocr-next-revision')).status,'succeeded');
+  const parent=await f.read(name);
+  assert.equal(parent.reason,'pr_superseded');
+  assert.equal(parent.exitCode,75);
+  const args=(await f.events()).filter(e=>e.type==='create').at(-1).args;
+  assert.ok(args.includes('OCR_PRIOR_SESSION='+id));
+  assert.ok(args.includes('OCR_REVISION_HEAD='+HEAD));
+  assert.equal(args.filter(a=>a.includes('target=/ocr-prior/')&&a.endsWith(',readonly')).length,3);
+  assert.ok(!args.some(a=>a.includes('target=/ocr-resume/')));
+  await runner.close();
+});

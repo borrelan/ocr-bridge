@@ -249,8 +249,18 @@ characters; the Job clamps it again.
 
 ### Cross-push checkpoints
 
-Without a checkpoint, every push re-reviews the whole `merge-base..head` range,
-so a PR that takes five pushes pays for five full reviews.
+The Docker receiver waits 90 seconds after the newest automatic request
+for a PR. A later head replaces the pending request. Commands run without
+that delay, including a command that joins the same pending review.
+
+If a push interrupts an automatic quick review, the bridge gives OCR up
+to 22 seconds to save settled work. The next compatible worker collects
+fresh evidence and can reuse clean assessments from the superseded head.
+Changed or related paths, changed analyzer signals, findings, open questions
+and unfinished files receive fresh review. A partial report never advances
+the public checkpoint. Missing or incompatible inputs fall back to review.
+
+After a complete review, the published checkpoint also enables range selection.
 
 1. When a complete native manifest proves every selected item completed or was
    reused, with no failed or waived items and no run failure, the poster appends

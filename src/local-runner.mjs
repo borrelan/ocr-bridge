@@ -18,7 +18,7 @@ const META_LIMIT = 128 * 1024;
 const SECRET = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIALS?|API_KEY|ACCESS_KEY)(?:$|_)/i;
 const FIXED = { HOME: '/tmp/ocr-home', OCR_HOME: '/tmp/ocr-home', OCR_TMPDIR: '/tmp',
   TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '', OCR_JOB_NAME: '', OCR_JOB_STARTED_AT: '',
-  OCR_RESUME_SESSION: '', OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '', OCR_COLLECTION_DIR: '', OCR_ANALYSIS_IMAGE: '' };
+  OCR_RESUME_SESSION: '', OCR_REVISION_HEAD: '', OCR_PRIOR_SESSION: '', OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '', OCR_COLLECTION_DIR: '', OCR_ANALYSIS_IMAGE: '' };
 const plain = v => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 const validJobName = name => typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(name);
 const validRef = v => typeof v === 'string' && v.length > 0 && v.length <= 1024
@@ -84,17 +84,18 @@ export class LocalRunner {
    * checkpoints) are allowed. Its output is never persisted by this module.
    * execFile/spawn follow node:child_process callback/process conventions.
    * @param {{root:string, image:string, analysisImage?:string, docker?:string, maxRunning?:number,
-   * maxQueued?:number, deadlineSeconds?:number, resolveEnv:(job:Job)=>Promise<Record<string,string>>,
+   * maxQueued?:number, debounceMs?:number, deadlineSeconds?:number, resolveEnv:(job:Job)=>Promise<Record<string,string>>,
    * requireNfs?:boolean, uid?:number, gid?:number, verifyHead?:boolean, checkJob?:(job:Job)=>Promise<void|{state:string,head:string}>,
    * onSuccess?:(job:Job,startedAt:number)=>Promise<void>, execFile?:typeof nativeExecFile, spawn?:typeof nativeSpawn}} options
    */
   constructor({ root, image, analysisImage = '', docker = 'docker', maxRunning = 1, maxQueued = 20,
     deadlineSeconds = 3600, resolveEnv, checkJob = async () => {}, verifyHead = false, requireNfs = true, uid = 1000, gid = 1000,
-    onSuccess, execFile = nativeExecFile, spawn = nativeSpawn }) {
+    debounceMs = 0, onSuccess, execFile = nativeExecFile, spawn = nativeSpawn }) {
     if (typeof root !== 'string' || !path.isAbsolute(root) || /[,\x00-\x1f]/.test(root)
       || typeof image !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}$/.test(image)
       || typeof docker !== 'string' || !docker || docker.includes('\0')
       || !Number.isSafeInteger(maxRunning) || maxRunning < 1 || maxRunning > 32
+      || !Number.isSafeInteger(debounceMs) || debounceMs < 0 || debounceMs > 3600000
       || !Number.isSafeInteger(maxQueued) || maxQueued < 1 || maxQueued > 10000
       || !Number.isFinite(deadlineSeconds) || deadlineSeconds <= 0 || deadlineSeconds > 604800
       || ![uid, gid].every(v => Number.isSafeInteger(v) && v > 0)
@@ -103,7 +104,7 @@ export class LocalRunner {
     if (analysisImage && (![analysisImage, image].every(value => /^sha256:[a-f0-9]{64}$/.test(value))
       || !path.isAbsolute(docker) || /[,\r\n]/.test(docker))) throw fault('invalid_collection_config');
     Object.assign(this, { root: path.resolve(root), image, analysisImage, docker, maxRunning, maxQueued,
-      deadlineSeconds, resolveEnv, checkJob, verifyHead, onSuccess, requireNfs, uid, gid, execFile, spawn });
+      deadlineSeconds, resolveEnv, checkJob, verifyHead, debounceMs, onSuccess, requireNfs, uid, gid, execFile, spawn });
     this.records = new Map(); this.workers = new Map(); this.serial = Promise.resolve();
     this.closing = false; this.ready = false;
   }
@@ -283,6 +284,7 @@ export class LocalRunner {
       if ([...this.records.values()].filter(r => r.status === 'queued' && !superseded.includes(r)).length >= this.maxQueued)
         throw fault('queue_full', 'job queue is full');
       const record = { version: 1, job, status: 'queued', createdAt: new Date().toISOString() };
+      if (this.debounceMs && !manualJob(job)) record.notBefore = Date.now() + this.debounceMs;
       await this._save(record);
       this.records.set(job.name, record);
       for (const previous of superseded) {
@@ -290,7 +292,12 @@ export class LocalRunner {
         previous.cancelReason = 'pr_superseded';
         const worker = this.workers.get(previous.job.name);
         if (previous.status === 'queued' && !previous.runId && !worker) await this._finishUnderLock(previous, 'failed', 'pr_superseded');
-        else worker?.controller.abort();
+        else if (worker && previous.status === 'running' && previous.reviewDepth === 'quick'
+            && await this._requestCheckpoint(previous)) {
+          // Never wait for an exiting worker while holding the admission lock.
+          const timer = setTimeout(() => worker.controller.abort(), 22000);
+          worker.done.then(() => clearTimeout(timer), () => clearTimeout(timer));
+        } else worker?.controller.abort();
       }
       this._schedule();
       return { created: true, name: job.name };
@@ -344,7 +351,15 @@ export class LocalRunner {
         ...(request.forceFull ? [{ name: 'OCR_FORCE_FULL', value: 'true' }] : []),
         ...(request.manual ? [{ name: 'OCR_MANUAL_REVIEW', value: 'true' }] : []), { name: 'OCR_INSTRUCTION', value: request.instruction || '' }] : [];
       const identity = validateJob({ name: 'query', repo, pr, head, env });
-      return [...this.records.values()].some(r => ACTIVE.has(r.status) && !r.cancelReason && (request ? sameRequest(r.job, identity) : sameHead(r.job, identity)));
+      const match = [...this.records.values()].find(r => ACTIVE.has(r.status) && !r.cancelReason
+        && (request ? sameRequest(r.job, identity) : sameHead(r.job, identity)));
+      // An explicit request joins the pending automatic review immediately.
+      if (request?.manual && match?.status === 'queued' && match.notBefore > Date.now()) {
+        await this._save({ ...match, notBefore: 0 });
+        match.notBefore = 0;
+        this._schedule();
+      }
+      return Boolean(match);
     });
   }
 
@@ -384,12 +399,18 @@ export class LocalRunner {
 
   _schedule() {
     if (!this.ready || this.closing || this.fatal) return;
+    clearTimeout(this.wakeup);
+    let earliest = Infinity;
     const records = [...this.records.values()].sort((a, b) =>
       Number(b.status === 'running' || b.cleanupPending) - Number(a.status === 'running' || a.cleanupPending)
       || a.createdAt.localeCompare(b.createdAt));
     for (const record of records) {
       if (this.workers.size >= this.maxRunning && !record.cancelReason) continue;
       if (this.workers.has(record.job.name) || (!['queued', 'running'].includes(record.status) && !record.cleanupPending)) continue;
+      if (record.status === 'queued' && !record.cancelReason && record.notBefore > Date.now()) {
+        earliest = Math.min(earliest, record.notBefore);
+        continue;
+      }
       const controller = new AbortController();
       const worker = { controller };
       this.workers.set(record.job.name, worker);
@@ -397,6 +418,7 @@ export class LocalRunner {
         this.workers.delete(record.job.name); this._schedule();
       });
     }
+    if (Number.isFinite(earliest)) this.wakeup = setTimeout(() => this._schedule(), Math.max(0, earliest - Date.now()));
   }
 
   async _storage(targets = []) {
@@ -656,17 +678,7 @@ export class LocalRunner {
     return file;
   }
 
-  async _resumeInputs(record, env, cacheKey) {
-    const parent = this.records.get(record.resumeOf);
-    if (!parent || !Number.isSafeInteger(parent.deadlineAt) || parent.deadlineAt !== record.deadlineAt
-      || parent.deadlineAt <= Date.now() + 60000 || parent.reason !== 'checkpointed' || parent.status !== 'failed' || parent.cleanupPending
-      || parent.cancelReason || parent.exitCode !== 75 || record.job.name !== 'ocr-resume-' + parent.runId
-      || !sameRequest(parent.job, record.job) || JSON.stringify(parent.job.env) !== JSON.stringify(record.job.env)
-      || !this.verifyHead || !this.analysisImage || !['quick','deep'].includes(env.OCR_REVIEW_DEPTH)
-      || (parent.reviewDepth ?? 'quick') !== reviewDepth(record.job, env.OCR_REVIEW_DEPTH)
-      || ['OCR_MAX_TOKENS_BUDGET','OCR_TASK_TIMEOUT'].some(k => (env[k] ?? parent.job.env.find(e => e.name === k)?.value ?? '0') !== '0')
-      || parent.analysisImage !== this.analysisImage || parent.cacheKey !== cacheKey
-      || !['result','retry'].includes(parent.checkpoint)) throw fault('invalid_resume_parent');
+  async _checkpointFiles(parent) {
     const tmp = path.join(this.realRoot, 'tmp', parent.job.name);
     const file = async (name, max = Infinity) => {
       const stat = await fs.lstat(name);
@@ -679,6 +691,43 @@ export class LocalRunner {
     const result = await file(path.join(tmp, parent.checkpoint + '.json'));
     const journal = await file(path.join(tmp, 'ocr-home/.opencodereview/sessions/workspace-repo', id + '.jsonl'));
     const bundle = await file(path.join(this.realRoot, 'results', parent.job.name, 'collection/evidence.json'), 8 * 1024 * 1024);
+    return {id,result,journal,bundle};
+  }
+
+  async _priorRevision(record, env, cacheKey) {
+    const job = record.job;
+    if (!this.verifyHead || !this.analysisImage || record.resumeOf || manualJob(job)
+        || env.OCR_REVIEW_DEPTH !== 'quick' || forceFull(job)) return;
+    const branch = j => j.env.find(e => e.name === 'BASE_REF')?.value;
+    const prior = [...this.records.values()].filter(r => samePR(r.job, job) && !manualJob(r.job)
+      && r.job.head !== job.head && branch(r.job) === branch(job) && r.cacheKey === cacheKey
+      && r.status === 'failed' && r.reason === 'pr_superseded' && r.exitCode === 75 && !r.cleanupPending
+      && r.image === this.image && r.analysisImage === this.analysisImage && r.reviewDepth === 'quick'
+      && ['result','retry'].includes(r.checkpoint)).sort((a,b) => b.createdAt.localeCompare(a.createdAt))[0];
+    if (!prior) return;
+    try {
+      const {id,journal,bundle} = await this._checkpointFiles(prior);
+      const policy = path.join(this.realRoot,'tmp',prior.job.name,'revision.policy');
+      const stat = await fs.lstat(policy);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 64 || await fs.realpath(policy) !== policy) return;
+      return {id,journal,bundle,policy,head:prior.job.head};
+    } catch {
+      console.warn('Unavailable superseded checkpoint', prior.job.name);
+    }
+  }
+
+  async _resumeInputs(record, env, cacheKey) {
+    const parent = this.records.get(record.resumeOf);
+    if (!parent || !Number.isSafeInteger(parent.deadlineAt) || parent.deadlineAt !== record.deadlineAt
+      || parent.deadlineAt <= Date.now() + 60000 || parent.reason !== 'checkpointed' || parent.status !== 'failed' || parent.cleanupPending
+      || parent.cancelReason || parent.exitCode !== 75 || record.job.name !== 'ocr-resume-' + parent.runId
+      || !sameRequest(parent.job, record.job) || JSON.stringify(parent.job.env) !== JSON.stringify(record.job.env)
+      || !this.verifyHead || !this.analysisImage || !['quick','deep'].includes(env.OCR_REVIEW_DEPTH)
+      || (parent.reviewDepth ?? 'quick') !== reviewDepth(record.job, env.OCR_REVIEW_DEPTH)
+      || ['OCR_MAX_TOKENS_BUDGET','OCR_TASK_TIMEOUT'].some(k => (env[k] ?? parent.job.env.find(e => e.name === k)?.value ?? '0') !== '0')
+      || parent.analysisImage !== this.analysisImage || parent.cacheKey !== cacheKey
+      || !['result','retry'].includes(parent.checkpoint)) throw fault('invalid_resume_parent');
+    const {id,result,journal,bundle} = await this._checkpointFiles(parent);
     const output = await this._directory('results/' + record.job.name + '/collection', true);
     await fs.copyFile(bundle, path.join(output, 'evidence.json'), fsFlags.COPYFILE_EXCL);
     await fs.chown(path.join(output, 'evidence.json'), this.uid, this.gid);
@@ -731,6 +780,7 @@ export class LocalRunner {
             || typeof v !== 'string' || v.length > 16384 || /[\r\n\0]/.test(v)
             || Object.hasOwn(FIXED, k) || ['REPO', 'PR_NUMBER', 'HEAD_SHA', 'OCR_POSTER'].includes(k))) throw fault('invalid_credentials');
         const cacheKey = repositoryCacheKey(record.job, dynamic);
+        const prior = await this._priorRevision(record, dynamic, cacheKey);
         const questions = await this._questionFile(record.job, cacheKey);
         const resume = record.resumeOf ? await this._resumeInputs(record, dynamic, cacheKey) : null;
         await this._directory('cache/git');
@@ -764,7 +814,7 @@ export class LocalRunner {
         const publicEnv = Object.fromEntries(record.job.env.map(e => [e.name, e.value]));
         for (const key of Object.keys(dynamic)) delete publicEnv[key];
         Object.assign(publicEnv, FIXED, { REPO: record.job.repo, PR_NUMBER: String(record.job.pr), HEAD_SHA: record.job.head,
-          OCR_RESUME_SESSION: resume?.id || '',
+          OCR_RESUME_SESSION: resume?.id || '', OCR_PRIOR_SESSION: prior?.id || '', OCR_REVISION_HEAD: prior?.head || '',
           OCR_JOB_NAME: record.job.name,
           OCR_JOB_STARTED_AT: String(Date.parse(record.startedAt)),
           OCR_GIT_CACHE_DIR: cache,
@@ -785,6 +835,9 @@ export class LocalRunner {
         }
         if (resume) args.push('--mount', 'type=bind,source=' + resume.result + ',target=/ocr-resume/result.json,readonly',
           '--mount', 'type=bind,source=' + resume.journal + ',target=/ocr-resume/session.jsonl,readonly');
+        if (prior) args.push('--mount','type=bind,source='+prior.journal+',target=/ocr-prior/session.jsonl,readonly',
+          '--mount','type=bind,source='+prior.bundle+',target=/ocr-prior/evidence.json,readonly',
+          '--mount','type=bind,source='+prior.policy+',target=/ocr-prior/policy,readonly');
         if (questions) args.push('--mount', 'type=bind,source=' + questions + ',target=/ocr-private/review-questions.json,readonly');
         args.push(this.image);
         await this.serial;
@@ -854,6 +907,26 @@ export class LocalRunner {
     }
   }
 
+  // Caller owns the serial lock. A missing marker means preparation or publication.
+  async _requestCheckpoint(record) {
+    if (!record.collecting || record.status !== 'running' || !this.verifyHead) return false;
+    const tmp = path.join(this.realRoot, 'tmp', record.job.name);
+    const active = path.join(tmp, 'review.active');
+    try {
+      const stat = await fs.lstat(active);
+      if (!stat.isFile() || stat.size > 6 || await fs.realpath(active) !== active) return false;
+      const stem = await fs.readFile(active, 'utf8');
+      if (!['result','retry'].includes(stem)) return false;
+      await this._save({ ...record, checkpoint: stem });
+      record.checkpoint = stem;
+      await this._atomic(path.join(tmp, 'review.stop'), stem);
+      return true;
+    } catch (error) {
+      if (error.code !== 'ENOENT') this.fatal = error;
+      return false;
+    }
+  }
+
   /** Cancel active attachments, settle exact owned workers, then release flock. @returns {Promise<void>} */
   async close() {
     if (!this.shutdown) this.shutdown = this._close();
@@ -862,30 +935,15 @@ export class LocalRunner {
 
   async _close() {
     this.closing = true;
+    clearTimeout(this.wakeup);
     await this.serial;
     if (this.initialization) await this.initialization.catch(() => {});
     await Promise.all([...this.workers].map(async ([name, worker]) => {
       const record = this.records.get(name);
-      if (record.collecting && record.status === 'running' && !record.cancelReason && this.verifyHead) {
-        const tmp = path.join(this.realRoot, 'tmp', name);
-        try {
-          const active = path.join(tmp, 'review.active');
-          const stat = await fs.lstat(active);
-          if (stat.isFile() && stat.size <= 6 && await fs.realpath(active) === active) {
-            const stem = await fs.readFile(active, 'utf8');
-            if (['result','retry'].includes(stem)) {
-              await this._exclusive(async () => {
-                if (record.status !== 'running' || record.cancelReason) return;
-                await this._save({ ...record, checkpoint: stem });
-                record.checkpoint = stem;
-                await this._atomic(path.join(tmp, 'review.stop'), stem);
-              });
-              let timer;
-              try { await Promise.race([worker.done, new Promise(resolve => { timer = setTimeout(resolve, 22000); })]); }
-              finally { clearTimeout(timer); }
-            }
-          }
-        } catch (error) { if (error.code !== 'ENOENT') this.fatal = error; }
+      if (await this._exclusive(() => !record.cancelReason && this._requestCheckpoint(record))) {
+        let timer;
+        try { await Promise.race([worker.done, new Promise(resolve => { timer = setTimeout(resolve, 22000); })]); }
+        finally { clearTimeout(timer); }
       }
       worker.controller.abort();
     }));

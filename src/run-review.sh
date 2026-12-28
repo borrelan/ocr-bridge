@@ -606,6 +606,40 @@ SCOPED
   log "incremental review from checkpoint $CHECKPOINT_SHA; $OCR_SCOPED_PATHS unchanged paths outside update"
 fi
 
+# Revision reuse is optional. Missing or incompatible evidence leaves every
+# selected item dispatchable. A superseded run never advances the sticky.
+unset OCR_REVISION_SESSION OCR_REVISION_PATHS
+if [[ $OCR_REVIEW_DEPTH == quick && -n ${OCR_COLLECTION_DIR:-} && ${OCR_MANUAL_REVIEW:-} != true &&
+      ${OCR_FORCE_FULL:-} != true ]] && ! is_off "${OCR_CHECKPOINT:-true}"; then
+  if node --input-type=module - "$WORKER_DIR/review-context.mjs" "$TMPD" <<'REVISION'
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+const [module,dir] = process.argv.slice(2);
+const { revisionPaths } = await import(module);
+const env = process.env;
+const policy = createHash('sha256').update(JSON.stringify([env.OCR_CHECKPOINT_POLICY_SHA,env.OCR_BASE_SHA,
+  env.OCR_FROM_SHA,env.OCR_REVIEW_POLICY_SHA,fs.readFileSync(dir+'/rule.json','utf8')])).digest('hex');
+fs.writeFileSync(dir+'/revision.policy',policy,{mode:0o600});
+if (!env.OCR_PRIOR_SESSION) process.exit(1);
+try {
+  if (fs.readFileSync('/ocr-prior/policy','utf8') !== policy) process.exit(1);
+  const read = root => JSON.parse(fs.readFileSync(root+'/evidence.json','utf8'));
+  const paths = await revisionPaths(env.OCR_FROM_SHA,env.OCR_REVISION_HEAD,env.OCR_REVIEWED_HEAD,
+    read('/ocr-prior'),read(env.OCR_COLLECTION_DIR));
+  if (!paths.length) process.exit(1);
+  fs.writeFileSync(dir+'/revision.paths',JSON.stringify(paths),{mode:0o600,flag:'wx'});
+} catch { process.exit(1); }
+REVISION
+  then
+    if [[ ${OCR_PRIOR_SESSION:-} =~ ^[0-9a-f-]{36}$ ]] && mkdir -p "$OCR_HOME/sessions/workspace-repo" &&
+        ln -s /ocr-prior/session.jsonl "$OCR_HOME/sessions/workspace-repo/$OCR_PRIOR_SESSION.jsonl"; then
+      export OCR_REVISION_SESSION="$OCR_PRIOR_SESSION" OCR_REVISION_PATHS="$TMPD/revision.paths"
+    fi
+  elif [ -n "${OCR_PRIOR_SESSION:-}" ]; then
+    log "no compatible revision checkpoints; reviewing selected items"
+  fi
+fi
+
 # Requirement/business context (PR title + description) goes through
 # `--background`, which OCR injects into the plan and main prompts. The receiver
 # already trims it to the recommended 2000 characters; clamp again here so a

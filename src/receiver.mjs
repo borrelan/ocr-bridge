@@ -864,7 +864,7 @@ export async function createRunner(cfg = config()) {
     root: cfg.root, image: cfg.jobImage, docker: cfg.docker, analysisImage: process.env.OCR_ANALYSIS_IMAGE,
     deadlineSeconds: cfg.deadlineSeconds,
     uid: Number(process.env.OCR_WORKER_UID || 1000), gid: Number(process.env.OCR_WORKER_GID || 1000),
-    resolveEnv: resolveJobEnv, onSuccess: syncPublishedThreads,
+    resolveEnv: resolveJobEnv, onSuccess: syncPublishedThreads, debounceMs: 90000,
     verifyHead: true,
     checkJob: job => checkJobOpen(job, config(), undefined, { includeHead: true }),
   });

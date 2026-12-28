@@ -1123,3 +1123,28 @@ setTimeout(() => process.exit(3),3000);
   assert.equal(fs.readFileSync(path.join(args.OCR_TMPDIR,'review.session'),'utf8'),id);
   assert.deepEqual(result.posts,[]);
 });
+
+test('unfinished revision offers only unaffected paths with compatible evidence', async t => {
+  const f = await cacheFixture(t);
+  const previous = commit(f.work,'src/b.rs','fn unrelated() {}\n','prior');
+  const head = commit(f.work,'src/c.rs','fn call() { first(); }\n','caller');
+  const bundle = rev => ({schema_version:2,base_sha:f.base,head_sha:rev,checks:[{tool:'smells',status:'completed',findings:[]}]});
+  const paths = (before, after) => {
+    const source = "import {revisionPaths} from " + JSON.stringify(new URL('./review-context.mjs', import.meta.url).href)
+      + ";console.log(JSON.stringify(await revisionPaths(...JSON.parse(process.argv[1]))))";
+    return JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',source,
+      JSON.stringify([f.base,previous,after.head_sha,before,after])],{cwd:f.work,encoding:'utf8'}));
+  };
+  assert.deepEqual(paths(bundle(previous),bundle(head)),['src/b.rs']);
+  const changed=bundle(head);changed.checks[0].version='2';
+  assert.deepEqual(paths(bundle(previous),changed),[]);
+  const related=bundle(head);related.checks[0].findings.push({path:'src/c.rs',related:[{path:'src/b.rs'}]});
+  assert.deepEqual(paths(bundle(previous),related),[]);
+  const existing = bundle(previous);
+  existing.checks[0].findings = structuredClone(related.checks[0].findings);
+  assert.deepEqual(paths(existing,related),['src/b.rs']);
+  related.checks[0].findings[0].message = 'new';
+  assert.deepEqual(paths(existing,related),[]);
+  const config=commit(f.work,'config.json','{}','config');
+  assert.deepEqual(paths(bundle(previous),bundle(config)),[]);
+});
