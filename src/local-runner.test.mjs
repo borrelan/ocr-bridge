@@ -1355,3 +1355,88 @@ test('superseding a running review flushes its private journal for the new head 
   assert.ok(!args.some(a=>a.includes('target=/ocr-resume/')));
   await runner.close();
 });
+
+test('first automatic baseline survives pushes, hands only complete work to the newest head, then yields to supersession', async t => {
+  const f = await fixture(t);
+  let head = HEAD;
+  const runner = f.make({ image:'sha256:'+'1'.repeat(64), analysisImage:'sha256:'+'2'.repeat(64),
+    verifyHead:true, debounceMs:90000, checkJob:async()=>({state:'open',head}),
+    resolveEnv:async()=>({...credentials, OCR_REVIEW_DEPTH:'quick', OCR_NO_PUBLIC_CHECKPOINT:'1', FAKE_HOLD_MS:'1500'}) });
+  const input = name => {
+    const j = job(name,{head});
+    j.env.push({name:'OCR_CHECKPOINT',value:'true'});
+    return j;
+  };
+  await runner.init();
+  const name = 'ocr-first';
+  await runner.enqueue(input(name));
+  assert.ok((await f.read(name)).notBefore > Date.now()+80000);
+  await runner.inFlight('owner/repo',7,head,{manual:true,provider:'github'});
+  await until(async()=> (await f.events()).some(e=>e.type==='running'));
+  const first = await f.read(name);
+  const pin = path.join(f.root,'cache/git',first.cacheKey,'repo.git/refs/heads/ocr-retained',name);
+  await fs.mkdir(pin,{recursive:true});
+  const base='e'.repeat(40);
+  await fs.writeFile(path.join(pin,'base'),base+'\n');
+  await fs.writeFile(path.join(pin,'head'),HEAD+'\n');
+  const id=randomUUID();
+  const selected=['finding.rs','question.rs','clean.rs'].map((p,i)=>({path:p,item_id:String(i).repeat(64),fingerprint:'a'.repeat(64)}));
+  const data={status:'complete',session_id:id,comments:[{path:'finding.rs'}],warnings:[{type:'investigation_needed',file:'question.rs'}],
+    manifest:{run_id:id,operation:'review',terminal_state:'complete',schema_version:'ocr.run-manifest/v1',
+      input:{resolved_head:HEAD,resolved_base:base},coverage:{selected,completed:selected,reused:[],failed:[],waived:[],excluded:[]}}};
+  await fs.writeFile(path.join(f.root,'tmp',name,'result.json'), JSON.stringify(data));
+  await fs.writeFile(path.join(f.root,'results',name,'collection/evidence.json'), JSON.stringify({head_sha:HEAD,base_sha:base}));
+  head='b'.repeat(40); await runner.enqueue(input('ocr-between'));
+  head=HEAD;
+  assert.equal((await runner.enqueue(input(name))).created,false);
+  assert.equal((await f.read('ocr-between')).reason,'pr_superseded');
+  head='b'.repeat(40); await runner.enqueue(input('ocr-between-again'));
+  head='c'.repeat(40); await runner.enqueue(input('ocr-latest'));
+  assert.equal((await f.read(name)).cancelReason,undefined);
+  assert.equal((await f.read('ocr-between-again')).reason,'pr_superseded');
+  assert.ok(!(await f.read('ocr-latest')).notBefore);
+  await until(async()=> (await f.events()).filter(e=>e.type==='running').length===2);
+  assert.equal((await f.read(name)).status,'succeeded');
+  const args=(await f.events()).filter(e=>e.type==='create').at(-1).args;
+  const prior=JSON.parse(args.find(a=>a.startsWith('OCR_PRIVATE_BASELINE=')).split('=')[1]);
+  assert.equal(prior.head,HEAD);
+  assert.deepEqual(prior.revisit,['finding.rs','question.rs']);
+  head='d'.repeat(40); await runner.enqueue(input('ocr-successor'));
+  const wait=(await f.read('ocr-successor')).notBefore-Date.now();
+  assert.ok(wait>15000 && wait<=20000);
+  assert.equal((await settled(f,'ocr-latest')).reason,'pr_superseded');
+  await runner.close();
+});
+
+test('running baseline reattaches across a newer head but still responds to closure', async t => {
+  for (const state of ['open','closed']) await t.test(state,async sub=>{
+    const f=await fixture(sub), first=f.make(); await first.init(); await first.close();
+    const name='ocr-pinned';
+    await seed(f,name,{running:true});
+    const record=await f.read(name);
+    await fs.writeFile(path.join(f.root,'state/jobs',name+'.json'), JSON.stringify({...record,baseline:true}));
+    const runner=f.make({verifyHead:true,checkJob:async()=>({state,head:'b'.repeat(40)})});
+    await runner.init();
+    assert.equal((await settled(f,name)).reason,state==='open'?'exit_zero':'pr_closed');
+    await runner.close();
+  });
+});
+
+test('incomplete or misbound private baselines cannot advance coverage', async t=>{
+  const f=await fixture(t), runner=f.make();
+  await runner.init();
+  const record={job:job('ocr-denied'),cacheKey:'a'.repeat(64)}, container={env:[]};
+  const tmp=path.join(f.root,'tmp',record.job.name);
+  await fs.mkdir(tmp);
+  const id=randomUUID(), selected=[{path:'a',item_id:'a'.repeat(64),fingerprint:'b'.repeat(64)}];
+  const good={status:'complete',session_id:id,manifest:{run_id:id,operation:'review',terminal_state:'complete',
+    schema_version:'ocr.run-manifest/v1',input:{resolved_head:HEAD,resolved_base:'e'.repeat(40)},
+    coverage:{selected,completed:selected,reused:[],failed:[],waived:[],excluded:[]}}};
+  for(const change of [{status:'partial'},{status:'failed'},{session_id:randomUUID()},
+      {warnings:[{type:'review_filter_unavailable'}]},
+      {manifest:{...good.manifest,input:{...good.manifest.input,resolved_head:'b'.repeat(40)}}}]) {
+    await fs.writeFile(path.join(tmp,'result.json'), JSON.stringify({...good,...change}));
+    assert.equal(await runner._completedBaseline(record,container),undefined);
+  }
+  await runner.close();
+});

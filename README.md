@@ -249,11 +249,19 @@ characters; the Job clamps it again.
 
 ### Cross-push checkpoints
 
-The Docker receiver waits 90 seconds after the newest automatic request
-for a PR. A later head replaces the pending request. Commands run without
-that delay, including a command that joins the same pending review.
+The Docker receiver waits 90 seconds for an initial automatic review and
+20 seconds for updates after a successful job or known checkpoint. Commands
+run without that delay, including a command that joins a pending review.
 
-If a push interrupts an automatic quick review, the bridge gives OCR up
+With checkpoints enabled, the first running automatic quick review stays
+on its pinned commit. Pushes replace a single pending revision, eligible as
+soon as the worker finishes. A moved head receives no stale review. The next
+worker uses the completed private baseline when no public checkpoint exists,
+rechecking changed and related files plus files with unpublished findings
+or investigation questions. Incompatible comparisons widen to a full review.
+Closing the PR still cancels both jobs.
+
+If a push interrupts an incremental quick review, the bridge gives OCR up
 to 22 seconds to save settled work. The next compatible worker collects
 fresh evidence and can reuse clean assessments from the superseded head.
 Changed or related paths, changed analyzer signals, findings, open questions

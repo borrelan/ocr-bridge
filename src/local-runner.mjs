@@ -1,5 +1,7 @@
 // Durable, single-owner Docker scheduler. root must already exist on NFS.
 // The receiver owns job construction, credentials, posting policy and image.
+import { reportStatus, reviewCoverage } from './review-coverage.mjs';
+import { checkpointPolicy } from './review-context.mjs';
 import { reviewDepth } from './comment-identity.mjs';
 import { collectForWorker, cleanupCollection } from './source-collection.mjs';
 import fs from 'node:fs/promises';
@@ -18,7 +20,7 @@ const META_LIMIT = 128 * 1024;
 const SECRET = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIALS?|API_KEY|ACCESS_KEY)(?:$|_)/i;
 const FIXED = { HOME: '/tmp/ocr-home', OCR_HOME: '/tmp/ocr-home', OCR_TMPDIR: '/tmp',
   TMPDIR: '/tmp', OCR_WORKDIR: '/workspace/repo', OCR_NO_UPDATE: '1', OCR_JOB_DEADLINE_AT: '', OCR_JOB_NAME: '', OCR_JOB_STARTED_AT: '',
-  OCR_RESUME_SESSION: '', OCR_REVISION_HEAD: '', OCR_PRIOR_SESSION: '', OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '', OCR_COLLECTION_DIR: '', OCR_ANALYSIS_IMAGE: '' };
+  OCR_PRIVATE_BASELINE: '', OCR_PROTECTED_BASELINE: '', OCR_RESUME_SESSION: '', OCR_REVISION_HEAD: '', OCR_PRIOR_SESSION: '', OCR_PUBLICATION_SERIALIZED: '', OCR_GIT_CACHE_DIR: '', OCR_COLLECTION_DIR: '', OCR_ANALYSIS_IMAGE: '' };
 const plain = v => v !== null && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 const validJobName = name => typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$/.test(name);
 const validRef = v => typeof v === 'string' && v.length > 0 && v.length <= 1024
@@ -61,6 +63,14 @@ const jobProvider = job => job.env.find(item => item.name === 'GIT_PROVIDER')?.v
 const samePR = (a, b) => jobProvider(a) === jobProvider(b) && a.repo.toLowerCase() === b.repo.toLowerCase() && a.pr === b.pr;
 const sameHead = (a, b) => samePR(a, b) && a.head.toLowerCase() === b.head.toLowerCase();
 const manualJob = job => job.env.some(item => item.name === 'OCR_MANUAL_REVIEW' && item.value === 'true');
+const checkpointEnabled = job => !manualJob(job) && !forceFull(job)
+  && job.env.some(e => e.name === 'OCR_CHECKPOINT' && e.value === 'true');
+const containerEnv = container => Object.fromEntries(container.env.map(entry => {
+  const i = entry.indexOf('=');
+  return [entry.slice(0, i), entry.slice(i + 1)];
+}));
+const protectedRun = r => r.status === 'running' && r.baseline === true && !r.cancelReason;
+const branchOf = job => job.env.find(e => e.name === 'BASE_REF')?.value;
 const instruction = job => job.env.find(item => item.name === 'OCR_INSTRUCTION')?.value || '';
 const forceFull = job => job.env.some(e => e.name === 'OCR_FORCE_FULL' && e.value === 'true');
 const sameRequest = (a, b) => sameHead(a, b) && instruction(a) === instruction(b) && forceFull(a) === forceFull(b);
@@ -156,9 +166,17 @@ export class LocalRunner {
         await this._save(record);
         this.records.set(name, record);
       }
+      this.rootLabel = createHash('sha256').update(this.realRoot).digest('hex');
       const checked = new Map();
       for (const record of this.records.values()) {
         if (!['queued', 'running'].includes(record.status) || record.cancelReason) continue;
+        // A receiver upgrade can inherit a worker launched before the role was persisted.
+        if (record.status === 'running' && record.baseline === undefined && this.verifyHead
+            && record.reviewDepth === 'quick' && checkpointEnabled(record.job) && record.collecting) {
+          const container = await this._inspect(record);
+          record.baseline = Boolean(container && !container.env.some(v => /^CHECKPOINT_SHA=.+/.test(v)));
+          await this._save(record);
+        }
         const key = JSON.stringify([jobProvider(record.job), record.job.repo.toLowerCase(), record.job.pr, this.verifyHead ? record.job.head : null]);
         if (!checked.has(key)) {
           try { await this._checkJob(record.job); checked.set(key, null); }
@@ -167,7 +185,7 @@ export class LocalRunner {
             checked.set(key, error.code);
           }
         }
-        if (checked.get(key) === 'pr_superseded' && record.status === 'running' && manualJob(record.job)) continue;
+        if (checked.get(key) === 'pr_superseded' && record.status === 'running' && (manualJob(record.job) || protectedRun(record))) continue;
         if (checked.get(key)) {
           await this._exclusive(async () => {
             await this._save({ ...record, cancelReason: checked.get(key) });
@@ -181,7 +199,6 @@ export class LocalRunner {
             await this._finishUnderLock(record, 'failed', record.cancelReason);
         }
       });
-      this.rootLabel = createHash('sha256').update(this.realRoot).digest('hex');
       this.ready = true;
       this._schedule();
     } catch (e) {
@@ -260,6 +277,16 @@ export class LocalRunner {
     return this._exclusive(async () => {
       this._available(); await this._storage();
       if (this.verifyHead) await this._checkJob(job);
+      const history = [...this.records.values()].filter(r => samePR(r.job, job));
+      const pinned = history.find(protectedRun);
+      const superseded = this.verifyHead && !manualJob(job) ? history.filter(r =>
+        ['queued', 'running'].includes(r.status) && !r.cancelReason && !manualJob(r.job)
+        && r !== pinned && r.job.head !== job.head) : [];
+      // A force-push back to the active baseline withdraws the pending delta.
+      if (pinned && !manualJob(job) && sameRequest(pinned.job, job)) {
+        await this._supersede(superseded);
+        return { created: false, name: pinned.job.name };
+      }
       const originalName = job.name;
       const visited = new Set();
       let selected = false;
@@ -279,29 +306,35 @@ export class LocalRunner {
       if (!selected) throw fault('job_generation_limit');
       const inflight = [...this.records.values()].find(r => ACTIVE.has(r.status) && !r.cancelReason && sameRequest(r.job, job));
       if (inflight) return { created: false, name: inflight.job.name };
-      const superseded = this.verifyHead && !manualJob(job) ? [...this.records.values()].filter(r =>
-        ['queued', 'running'].includes(r.status) && !r.cancelReason && !manualJob(r.job) && samePR(r.job, job) && r.job.head !== job.head) : [];
       if ([...this.records.values()].filter(r => r.status === 'queued' && !superseded.includes(r)).length >= this.maxQueued)
         throw fault('queue_full', 'job queue is full');
       const record = { version: 1, job, status: 'queued', createdAt: new Date().toISOString() };
-      if (this.debounceMs && !manualJob(job)) record.notBefore = Date.now() + this.debounceMs;
+      if (this.debounceMs && !manualJob(job) && !pinned) {
+        // History only shortens a timer. It never authorizes narrowing the comparison.
+        const update = history.some(r => r.completedBaseline || r.incremental || r.status === 'succeeded');
+        record.notBefore = Date.now() + (update ? Math.min(20000, this.debounceMs) : this.debounceMs);
+      }
       await this._save(record);
       this.records.set(job.name, record);
-      for (const previous of superseded) {
-        await this._save({ ...previous, cancelReason: 'pr_superseded' });
-        previous.cancelReason = 'pr_superseded';
-        const worker = this.workers.get(previous.job.name);
-        if (previous.status === 'queued' && !previous.runId && !worker) await this._finishUnderLock(previous, 'failed', 'pr_superseded');
-        else if (worker && previous.status === 'running' && previous.reviewDepth === 'quick'
-            && await this._requestCheckpoint(previous)) {
-          // Never wait for an exiting worker while holding the admission lock.
-          const timer = setTimeout(() => worker.controller.abort(), 22000);
-          worker.done.then(() => clearTimeout(timer), () => clearTimeout(timer));
-        } else worker?.controller.abort();
-      }
+      await this._supersede(superseded);
       this._schedule();
       return { created: true, name: job.name };
     });
+  }
+
+  async _supersede(superseded) {
+    for (const previous of superseded) {
+      await this._save({ ...previous, cancelReason: 'pr_superseded' });
+      previous.cancelReason = 'pr_superseded';
+      const worker = this.workers.get(previous.job.name);
+      if (previous.status === 'queued' && !previous.runId && !worker) await this._finishUnderLock(previous, 'failed', 'pr_superseded');
+      else if (worker && previous.status === 'running' && previous.reviewDepth === 'quick'
+          && await this._requestCheckpoint(previous)) {
+        // Never wait for an exiting worker while holding the admission lock.
+        const timer = setTimeout(() => worker.controller.abort(), 22000);
+        worker.done.then(() => clearTimeout(timer), () => clearTimeout(timer));
+      } else worker?.controller.abort();
+    }
   }
 
   /** Persist PR closure before revoking credentials or acting on owned containers.
@@ -407,6 +440,8 @@ export class LocalRunner {
     for (const record of records) {
       if (this.workers.size >= this.maxRunning && !record.cancelReason) continue;
       if (this.workers.has(record.job.name) || (!['queued', 'running'].includes(record.status) && !record.cleanupPending)) continue;
+      if (record.status === 'queued' && !record.cancelReason && !manualJob(record.job)
+          && records.some(other => protectedRun(other) && samePR(record.job, other.job))) continue;
       if (record.status === 'queued' && !record.cancelReason && record.notBefore > Date.now()) {
         earliest = Math.min(earliest, record.notBefore);
         continue;
@@ -615,9 +650,46 @@ export class LocalRunner {
     };
   }
 
+  // Read only after Docker exit. Pin both Git tips independently of the
+  // native merge base, and retain paths, never model prose or credentials.
+  async _completedBaseline(record, container) {
+    const read = async (relative, max) => {
+      const file = path.join(this.realRoot, relative);
+      const stat = await fs.lstat(file);
+      if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > max || await fs.realpath(file) !== file)
+        throw fault('invalid_baseline');
+      return fs.readFile(file, 'utf8');
+    };
+    const { name, head } = record.job;
+    if (!/^[a-f0-9]{64}$/.test(record.cacheKey)) return;
+    const data = JSON.parse(await read('tmp/' + name + '/result.json', 4 * LOG_LIMIT));
+    const input = data.manifest?.input;
+    if (reportStatus(data) !== 'Complete' || data.manifest.operation !== 'review'
+        || !data.session_id || data.session_id !== data.manifest.run_id || input?.resolved_head !== head
+        || !/^[a-f0-9]{40}$/.test(input.resolved_base)) return;
+    const evidence = JSON.parse(await read('results/' + name + '/collection/evidence.json', LOG_LIMIT));
+    if (evidence.base_sha !== input.resolved_base || evidence.head_sha !== head) return;
+    const pins = 'cache/git/' + record.cacheKey + '/repo.git/refs/heads/ocr-retained/' + name;
+    const base = (await read(pins + '/base', 41)).trim();
+    if (!/^[a-f0-9]{40}$/.test(base) || (await read(pins + '/head', 41)).trim() !== head) return;
+    const { coveredPaths } = reviewCoverage(data);
+    const revisit = [...new Set([...(data.comments ?? []).map(c => c.path),
+      ...(data.warnings ?? []).filter(w => w.type === 'investigation_needed').map(w => w.file)])];
+    if (revisit.some(file => !coveredPaths.has(file)) || Buffer.byteLength(JSON.stringify(revisit)) > 16384) return;
+    const env = containerEnv(container);
+    // The exact base commit already binds the trusted rule tree.
+    const settings = checkpointPolicy('', { ...env, OCR_REPORT_STYLE: env.OCR_REPORT_STYLE || 'native' }).policy;
+    return { head, base, from:input.resolved_base, settings, revisit };
+  }
+
+  _pendingUpdate(record) {
+    return [...this.records.values()].some(r => !r.cancelReason && r.status === 'queued'
+      && !manualJob(r.job) && samePR(r.job,record.job) && r.job.head !== record.job.head);
+  }
+
   async _finish(record, status, reason, container) {
     await this._exclusive(() => this._finishUnderLock(record, status, reason, container));
-    if (record.status === 'succeeded' && this.maxRunning === 1 && this.onSuccess) {
+    if (record.status === 'succeeded' && record.reason !== 'private_baseline' && this.maxRunning === 1 && this.onSuccess) {
       // Keep the serialized worker slot, but release the admission lock. A
       // provider failure cannot change Docker's already persisted outcome.
       try { await this.onSuccess(structuredClone(record.job), Date.parse(record.startedAt)); }
@@ -629,6 +701,16 @@ export class LocalRunner {
   async _finishUnderLock(record, status, reason, container) {
     if (record.cancelReason && reason !== 'container_ownership_mismatch' && (container || !record.runId)) {
       status = 'failed'; reason = record.cancelReason;
+    }
+    if (protectedRun(record) && container?.state.Status === 'exited'
+        && (status === 'succeeded' || (reason === 'nonzero_exit' && this._pendingUpdate(record)
+          && container.state.ExitCode === 1 && !container.env.some(v => v.startsWith('OCR_PROTECTED_BASELINE='))))) {
+      // Pre-upgrade posters exit 1 on a moved head. Only a complete native
+      // manifest is reusable. Preserve the original failed publication status.
+      try {
+        record.completedBaseline = await this._completedBaseline(record, container);
+        if (status === 'succeeded' && record.completedBaseline && this._pendingUpdate(record)) reason = 'private_baseline';
+      } catch { console.error('Baseline unavailable for', record.job.name); }
     }
     Object.assign(record, { status, reason, finishedAt: new Date().toISOString(), cleanupPending: Boolean(container || record.collecting) });
     if (container) record.exitCode = container.state.ExitCode;
@@ -647,10 +729,7 @@ export class LocalRunner {
   }
 
   async _collect(record, container, signal) {
-    const env = Object.fromEntries(container.env.map(entry => {
-      const i = entry.indexOf('=');
-      return [entry.slice(0, i), entry.slice(i + 1)];
-    }));
+    const env = containerEnv(container);
     const cache = path.join(this.realRoot, 'cache/git', repositoryCacheKey(record.job, env));
     if (!this.analysisImage || this.analysisImage !== env.OCR_ANALYSIS_IMAGE || env.OCR_GIT_CACHE_DIR !== cache
       || !/^[0-9a-f-]{36}$/.test(record.runId)) throw fault('collection_identity');
@@ -662,9 +741,8 @@ export class LocalRunner {
 
   async _questionFile(job, cacheKey) {
     if (reviewDepth(job, 'quick') !== 'deep') return;
-    const branch = j => j.env.find(e => e.name === 'BASE_REF')?.value;
     const prior = [...this.records.values()].filter(r => r.status === 'succeeded' && !r.cleanupPending
-      && sameHead(r.job, job) && branch(r.job) === branch(job)
+      && sameHead(r.job, job) && branchOf(r.job) === branchOf(job)
       && (r.cacheKey ?? repositoryCacheKey(r.job, {})) === cacheKey
       && (r.reviewDepth ?? reviewDepth(r.job, 'quick')) === 'quick')
       .sort((a,b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt))[0];
@@ -698,9 +776,8 @@ export class LocalRunner {
     const job = record.job;
     if (!this.verifyHead || !this.analysisImage || record.resumeOf || manualJob(job)
         || env.OCR_REVIEW_DEPTH !== 'quick' || forceFull(job)) return;
-    const branch = j => j.env.find(e => e.name === 'BASE_REF')?.value;
     const prior = [...this.records.values()].filter(r => samePR(r.job, job) && !manualJob(r.job)
-      && r.job.head !== job.head && branch(r.job) === branch(job) && r.cacheKey === cacheKey
+      && r.job.head !== job.head && branchOf(r.job) === branchOf(job) && r.cacheKey === cacheKey
       && r.status === 'failed' && r.reason === 'pr_superseded' && r.exitCode === 75 && !r.cleanupPending
       && r.image === this.image && r.analysisImage === this.analysisImage && r.reviewDepth === 'quick'
       && ['result','retry'].includes(r.checkpoint)).sort((a,b) => b.createdAt.localeCompare(a.createdAt))[0];
@@ -780,7 +857,14 @@ export class LocalRunner {
             || typeof v !== 'string' || v.length > 16384 || /[\r\n\0]/.test(v)
             || Object.hasOwn(FIXED, k) || ['REPO', 'PR_NUMBER', 'HEAD_SHA', 'OCR_POSTER'].includes(k))) throw fault('invalid_credentials');
         const cacheKey = repositoryCacheKey(record.job, dynamic);
-        const prior = await this._priorRevision(record, dynamic, cacheKey);
+        const managed = this.verifyHead && this.analysisImage && checkpointEnabled(record.job)
+          && dynamic.OCR_REVIEW_DEPTH === 'quick';
+        const baseline = managed && !dynamic.CHECKPOINT_SHA && dynamic.OCR_NO_PUBLIC_CHECKPOINT === '1'
+          ? [...this.records.values()].filter(r => r.completedBaseline && !r.cleanupPending && !r.cancelReason
+            && samePR(r.job, record.job) && branchOf(r.job) === branchOf(record.job) && r.cacheKey === cacheKey
+            && r.analysisImage === this.analysisImage && r.job.head !== record.job.head)
+            .sort((a,b) => b.finishedAt.localeCompare(a.finishedAt))[0]?.completedBaseline : undefined;
+        const prior = baseline ? undefined : await this._priorRevision(record, dynamic, cacheKey);
         const questions = await this._questionFile(record.job, cacheKey);
         const resume = record.resumeOf ? await this._resumeInputs(record, dynamic, cacheKey) : null;
         await this._directory('cache/git');
@@ -798,6 +882,8 @@ export class LocalRunner {
           await this._storage([path.join(this.realRoot, 'workspaces', record.job.name), path.join(this.realRoot, 'tmp', record.job.name)]);
           record.cacheKey = cacheKey;
           if (this.analysisImage) {
+            record.baseline = Boolean(managed && !dynamic.CHECKPOINT_SHA && !baseline);
+            record.incremental = Boolean(managed && !record.baseline);
             record.collecting = true;
             record.analysisImage = this.analysisImage;
             record.image = this.image;
@@ -814,6 +900,8 @@ export class LocalRunner {
         const publicEnv = Object.fromEntries(record.job.env.map(e => [e.name, e.value]));
         for (const key of Object.keys(dynamic)) delete publicEnv[key];
         Object.assign(publicEnv, FIXED, { REPO: record.job.repo, PR_NUMBER: String(record.job.pr), HEAD_SHA: record.job.head,
+          OCR_PROTECTED_BASELINE: record.baseline ? '1' : '',
+          OCR_PRIVATE_BASELINE: baseline ? JSON.stringify(baseline) : '',
           OCR_RESUME_SESSION: resume?.id || '', OCR_PRIOR_SESSION: prior?.id || '', OCR_REVISION_HEAD: prior?.head || '',
           OCR_JOB_NAME: record.job.name,
           OCR_JOB_STARTED_AT: String(Date.parse(record.startedAt)),

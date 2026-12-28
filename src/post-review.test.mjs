@@ -1386,3 +1386,13 @@ test('ambiguous validation keys quarantine every matching group in any order', a
     assert.match(publishedSummary(api), /Status: \*\*Partial\*\*/);
   }
 });
+
+test('protected baseline checks authority before any remote mutations or reports', async t => {
+  for (const [head, closed, invalid] of [['e'.repeat(40), false, false], ['c'.repeat(40),true,false], ['?',false,true]]) {
+    const api = await fixturePoster(t,reportData(),{state:{head,closed}}, {OCR_PROTECTED_BASELINE:'1'},invalid);
+    assert.deepEqual(api.received.map(r=>[r.method,r.url]),[['GET','/repos/o/r/pulls/1']]);
+  }
+  const state={head:'c'.repeat(40),comments:[],reports:[],reviews:[],nextId:0};
+  const api=await fixturePoster(t,reportData(),{state},{OCR_PROTECTED_BASELINE:'1'});
+  assert.ok(api.received.some(r=>r.method==='POST' && r.url.endsWith('/issues/1/comments')));
+});

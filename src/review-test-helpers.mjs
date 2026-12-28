@@ -29,7 +29,7 @@ export const mockGithub = async (stickyBody, {
         const page = Number(u.searchParams.get('page') || 1);
         const owned = { user: { login: 'bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 77 } };
         if (req.method === 'GET' && u.pathname === '/repos/o/r/pulls/1') return json(200, {
-          head: { sha: state.liveHead || state.head }, base: { sha: state.base }, html_url: 'https://github.com/o/r/pull/1',
+          state: state.closed ? 'closed' : 'open', head: { sha: state.liveHead || state.head }, base: { sha: state.base }, html_url: 'https://github.com/o/r/pull/1',
         });
         if (req.method === 'GET' && u.pathname === '/repos/o/r/pulls/1/comments') {
           const status = state.discoveryStatus || 200;

@@ -377,6 +377,8 @@ if (!delta.size || !names(base + '...' + previous).every(name => delta.has(name)
 PATHS
 }
 
+# A completed private baseline has no sticky to carry forward. Use it only
+# for the first catch-up under the same base, merge base and reviewer policy.
 # Cross-push checkpoint: the previous run left the head it fully covered in the
 # sticky summary. Review only checkpoint..head when the repo state still proves
 # that range is complete: the base has not moved, the webhook head is what we
@@ -386,6 +388,19 @@ FROM_REF="origin/${BASE_REF}"
 FULL_FROM_SHA="$("${COMMAND[@]}" git merge-base --end-of-options "$BASE_SHA" "$REVIEWED_HEAD")"
 scope=full
 unset OCR_SCOPED_PATHS
+if [[ -n ${OCR_PRIVATE_BASELINE:-} && -z ${CHECKPOINT_SHA:-} && $OCR_REVIEW_DEPTH == quick &&
+      ${OCR_MANUAL_REVIEW:-} != true && ${OCR_FORCE_FULL:-} != true ]] && ! is_off "${OCR_CHECKPOINT:-true}"; then
+  CHECKPOINT_SHA="$(node --input-type=module - "$WORKER_DIR/review-context.mjs" "$BASE_SHA" "$FULL_FROM_SHA" <<'PRIVATE'
+const [module,base,from] = process.argv.slice(2);
+const { checkpointPolicy } = await import(module);
+const saved = JSON.parse(process.env.OCR_PRIVATE_BASELINE);
+if (saved.base === base && saved.from === from && /^[0-9a-f]{40}$/.test(saved.head)
+    && saved.settings === checkpointPolicy('').policy && Array.isArray(saved.revisit)
+    && saved.revisit.every(p => typeof p === 'string' && p)) process.stdout.write(saved.head);
+PRIVATE
+)"
+  CHECKPOINT_BASE_SHA="$BASE_SHA"
+fi
 if [ -n "${CHECKPOINT_SHA:-}" ] && [ -n "${CHECKPOINT_BASE_SHA:-}" ] \
   && [ "$BASE_SHA" = "${CHECKPOINT_BASE_SHA}" ] && [ "$REVIEWED_HEAD" = "$HEAD_SHA" ]; then
   if [ -n "${OCR_GIT_CACHE_DIR:-}" ]; then
@@ -402,7 +417,8 @@ import { pathToFileURL } from 'node:url';
 const [module, base, previous, head, tmp] = process.argv.slice(2);
 const { updateScope } = await import(pathToFileURL(module));
 try {
-  const { mode, exclude } = await updateScope(base, previous, head);
+  const saved = JSON.parse(process.env.OCR_PRIVATE_BASELINE || 'null');
+  const { mode, exclude } = await updateScope(base, previous, head, false, saved?.revisit);
   if (exclude) fs.writeFileSync(tmp + '/scope.json', JSON.stringify(exclude), { mode: 0o600, flag: 'wx' });
   process.stdout.write(mode);
 } catch {

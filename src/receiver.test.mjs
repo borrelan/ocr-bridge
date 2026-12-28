@@ -179,6 +179,9 @@ test('checkpoint discovery admits only owned App summaries and requires complete
   t.after(() => { api.closeAllConnections(); api.close(); });
   const cfg = { gh: `http://127.0.0.1:${api.address().port}`, appId: 7, botLogin: 'reviewer[bot]' };
   assert.equal(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), null);
+  const absent = Symbol();
+  const lookup = () => lastCheckpoint(cfg,'github','fixture-token','o/r',1,'quick',absent);
+  assert.equal(await lookup(),absent);
   mode = 'owned'; pages.length = 0;
   assert.deepEqual(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), { head, base });
   assert.deepEqual(pages, [1, 2]);
@@ -188,6 +191,7 @@ test('checkpoint discovery admits only owned App summaries and requires complete
     assert.equal(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), null, mode);
   }
   mode = 'broken';
+  assert.equal(await lookup(),null);
   assert.equal(await lastCheckpoint(cfg, 'github', 'fixture-token', 'o/r', 1), null);
 });
 

@@ -1148,3 +1148,23 @@ test('unfinished revision offers only unaffected paths with compatible evidence'
   const config=commit(f.work,'config.json','{}','config');
   assert.deepEqual(paths(bundle(previous),bundle(config)),[]);
 });
+
+test('private baseline revisits outstanding files, widens on policy or range drift and never carries a sticky', async t=>{
+  const f=await cacheFixture(t);
+  write(f.work,'question.rs','fn check() {}\n');
+  const previous=commit(f.work,'finding.rs','fn issue() {}\n','baseline');
+  const head=commit(f.work,'latest.rs','fn latest() {}\n','push');
+  f.publish({'refs/pull/7/head':head});
+  const settings=checkpointPolicy('',{OCR_LLM_MODEL:'m',OCR_REPORT_STYLE:'native',OCR_REVIEW_DEPTH:'quick'}).policy;
+  const baseline={settings,base:f.base,from:f.base,head:previous,revisit:['finding.rs','question.rs']};
+  for (const [name,override] of [['valid',{}],['policy',{settings:'0'.repeat(64)}],['range',{from:previous}],['moved',{base:previous}]]) {
+    reset(f.root);
+    const env=f.env(name,{HEAD_SHA:head,OCR_REVIEW_DEPTH:'quick',OCR_PRIVATE_BASELINE:JSON.stringify({...baseline,...override})});
+    const result=f.run(env);
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(result.reviews.length,1);
+    const rule=JSON.parse(fs.readFileSync(path.join(env.OCR_TMPDIR,'rule.json')));
+    assert.deepEqual(rule.exclude||[],name==='valid'?['src/a.rs']:[]);
+    assert.doesNotMatch(result.stderr,/carrying review/);
+  }
+});

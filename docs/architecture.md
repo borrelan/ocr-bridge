@@ -53,7 +53,18 @@ Only complete coverage of the original partition can reach publication.
 An abrupt kill may leave no manifest. An incompatible checkpoint, missing
 journal or changed analyzer image fails closed. A receiver crash with a live
 worker still reattaches to that same container. Closing a PR never requests a checkpoint.
-An automatic push may interrupt a managed quick worker through the same
+Cancelling every first review can starve a busy PR. With checkpoints on,
+the scheduler persists the running automatic quick baseline role across
+reattachment and replaces only its queued successor. The trade-off is that
+an obsolete initial comparison may finish. Publication still requires the
+current head. The terminal writer derives a private checkpoint only from
+complete native coverage, matching evidence, pinned Git tips and effective
+review settings. The next worker requires confirmed absence of a public
+checkpoint, matching authority, PR, branch, analyzer, policy, base and
+merge base, and ancestor history. Unpublished findings and questions
+require fresh assessment on the current PR diff. No stale comments transfer.
+
+A push may interrupt an incremental quick worker through the same
 flush protocol. A superseded parent remains cancelled and cannot resume
 or publish its old head. The trusted runner can mount its journal, policy
 and analyzer evidence read-only for the same PR, provider, branch, cache
@@ -63,7 +74,9 @@ signals. Impact selection uses the existing conservative import and symbol
 heuristics. Native OCR registers the entire current selection first and
 credits only matching settled clean fingerprints with matching repository,
 runtime and model. No path is excluded by this partial reuse mechanism.
-The Docker scheduler persists a 90-second quiet period per automatic head.
+The Docker scheduler persists a 90-second initial quiet period, shortened
+to 20 seconds for updates. The pending catch-up behind an active baseline
+has no additional delay.
 Waiting consumes no worker slot and survives restart. Explicit commands
 do not wait for the quiet period. Preparation has no native handoff.
 A successor must match the effective review depth stored at launch. Legacy

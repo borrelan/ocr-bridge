@@ -489,7 +489,7 @@ export { CHECKPOINT_RE, parseCheckpoint } from './comment-identity.mjs';
 
 // Previous checkpoint for a PR, if the bot has posted one. Fail-closed: any
 // error means the job falls back to the full merge-base range.
-export async function lastCheckpoint(cfg, provider, token, repo, pr, depth = 'quick') {
+export async function lastCheckpoint(cfg, provider, token, repo, pr, depth = 'quick', absent = null) {
   try {
     let checkpoint = null;
     for (let page = 1; page <= 1000; page += 1) {
@@ -512,7 +512,7 @@ export async function lastCheckpoint(cfg, provider, token, repo, pr, depth = 'qu
           if (!checkpoint) return null;
         }
       }
-      if (comments.length < 100) return checkpoint;
+      if (comments.length < 100) return checkpoint ?? absent;
     }
     throw new Error('Checkpoint pagination limit reached');
   } catch (err) {
@@ -818,8 +818,12 @@ async function resolveJobEnv(job) {
   }
   const depth = reviewDepth(job, process.env.OCR_REVIEW_DEPTH);
   if (cfg.checkpoint && !job.env.some(e => e.name === 'OCR_FORCE_FULL' && e.value === 'true')) {
-    const checkpoint = await lastCheckpoint(cfg, provider, token, job.repo, job.pr, depth);
-    if (checkpoint) {
+    // A private baseline can fill a confirmed gap, never a discovery failure.
+    const absent = Symbol('no published checkpoint');
+    const checkpoint = await lastCheckpoint(cfg, provider, token, job.repo, job.pr, depth, absent);
+    if (checkpoint === absent) {
+      if (cfg.runner === 'docker') env.OCR_NO_PUBLIC_CHECKPOINT = '1';
+    } else if (checkpoint) {
       env.CHECKPOINT_SHA = checkpoint.head;
       env.CHECKPOINT_BASE_SHA = checkpoint.base;
       if (checkpoint.policy) env.CHECKPOINT_POLICY_SHA = checkpoint.policy;

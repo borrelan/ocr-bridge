@@ -60,7 +60,7 @@ function references(source) {
   return { names, declarations, imports };
 }
 
-export async function updateScope(base, previous, head, partial = false) {
+export async function updateScope(base, previous, head, partial = false, revisit = []) {
   const delta = await changedSources(previous, head);
   if (!delta.size) return { mode: 'full' };
   const current = await changedSources(base, head);
@@ -69,9 +69,13 @@ export async function updateScope(base, previous, head, partial = false) {
   const modules = new Set([...delta.keys()].map(stem));
   const updated = references([...delta.values()].join('\n'));
   const overlaps = (a, b) => { for (const name of a) if (b.has(name)) return true; return false; };
+  const outstanding = new Set(revisit);
   const exclude = [];
   let related = false;
   for (const [file, patch] of current) {
+    // A private baseline never posted its findings. Include the whole PR
+    // hunk for those files even if the update itself touches only one line.
+    if (outstanding.has(file)) { related = true; continue; }
     if (touched.has(file.toLowerCase())) continue;
     const prior = references(patch);
     if (updated.imports.has(stem(file)) || overlaps(prior.imports, modules)
@@ -87,7 +91,7 @@ export async function updateScope(base, previous, head, partial = false) {
   }
   // If a path was reverted, the full PR diff cannot represent the update.
   // Preserve its delta instead of claiming the missing file was reassessed.
-  if ([...delta.keys()].some(name => !current.has(name))) return { mode: 'delta' };
+  if ([...delta.keys()].some(name => !current.has(name))) return { mode: revisit.length ? 'full' : 'delta' };
   if (!related && ![...delta.keys()].some(name => current.get(name) !== delta.get(name))) return { mode: 'delta' };
   if (!exclude.length) return { mode: 'full' };
   // Native exclusion globs are case insensitive. Never hide a changed or

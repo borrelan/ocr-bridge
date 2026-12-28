@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { appId, ownedGithubComment, parseCheckpoint } from './comment-identity.mjs';
-import { apiRequest, githubComments } from './review-api.mjs';
+import { apiRequest, githubComments, providerPullRequestState } from './review-api.mjs';
 import { reviewCoverage, reportStatus, unavailableFilters } from './review-coverage.mjs';
 import { lifecycleContext, publishGithubLifecycle, discoverHistory } from './github-review-lifecycle.mjs';
 import { planLifecycle, readLifecycle, legacyFingerprint } from './review-lifecycle.mjs';
@@ -697,6 +697,14 @@ export async function main() {
       && reportStatus(data) === 'Complete' && data.manifest.input?.resolved_head === identity.head
       && data.manifest.input?.resolved_base === identity.base) {
     await saveQuestions(process.env.OCR_TMPDIR + '/review-questions.json', identity, data.warnings, reviewCoverage(data).coveredPaths);
+  }
+  if (process.env.OCR_PROTECTED_BASELINE === '1') {
+    const current = await providerPullRequestState(api, provider, typeof token === 'function' ? await token() : token,
+      repo, Number(pr), { includeHead:true });
+    if (current.state !== 'open' || current.head !== sha) {
+      console.error('post-review: retaining baseline privately because the PR moved or closed');
+      return;
+    }
   }
   const receiverStatus = unavailableFilters(data).length ? reportStatus(data).toLowerCase() : data.status || 'success';
   const findings = validatedCandidates(data).map(finding => {
