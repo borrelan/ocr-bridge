@@ -124,7 +124,7 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
     const observed = entry.lastSeen;
     return `${format.finding(entry.finding)}\n\n**Finding status: ${state}.**`
       + ` Last assessed at \`${safe(observed || 'unknown')}\`.`
-      + `\nLatest reviewed location (original thread anchor retained): [\`${safe(entry.finding.path)}:${safe(entry.finding.end_line ?? entry.finding.start_line ?? '?')}\`](${sourceLink(context, entry.finding)}).`
+      + `\nLatest reviewed location (original thread anchor retained): [${format.codeSpan(entry.finding.path + ':' + (entry.finding.end_line ?? entry.finding.start_line ?? '?'))}](${sourceLink(context, entry.finding)}).`
       + '\nReview evidence only; execution of a fix is not demonstrated.'
       + `\n\n<!-- ocr-issue: ${entry.id} -->`;
   };
@@ -144,7 +144,7 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
     const lines = [];
     for (const item of ledger.items) {
       if (item.state !== 'open' || item.comment || current.has(item.id)) continue;
-      lines.push('', `#### \`${safe(item.finding.path)}\``, '', format.finding(item.finding));
+      lines.push('', `#### ${format.codeSpan(item.finding.path)}`, '', format.finding(item.finding));
     }
     return lines.join('\n');
   };

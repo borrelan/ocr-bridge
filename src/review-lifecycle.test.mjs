@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
+import { commentBody } from './post-review.mjs';
 import { legacyFingerprint, readLifecycle, encodeLifecycle, planLifecycle } from './review-lifecycle.mjs';
 
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -339,7 +340,10 @@ test('legacy unknown provenance remains null; replies and unmarked or duplicate-
   const unknown = legacy({ commit_id: 'bad', original_commit_id: undefined, body: '<script>x</script>\n' + legacy().body });
   const imported = plan(null, [], context(), { legacyComments: [unknown] }).ledger.items[0];
   assert.equal(imported.firstSeen, null); assert.equal(imported.lastSeen, null);
-  assert.equal(imported.finding.content.includes('<script>'), false);
+  assert.ok(imported.finding.content.includes('<script>'));
+  const rendered = commentBody(imported.finding);
+  assert.doesNotMatch(rendered, /<script>|&amp;lt;script/);
+  assert.match(rendered, /&lt;script&gt;x&lt;\/script&gt;/);
   assert.equal(imported.comment.head, undefined);
   const fallback = plan(null, [], context(), { legacyComments: [legacy({ commit_id: 'bad', original_commit_id: head('c') })] }).ledger.items[0];
   assert.equal(fallback.firstSeen, head('c'));

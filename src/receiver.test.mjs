@@ -27,7 +27,7 @@ import { KubernetesRunner, buildKubernetesJob } from './kubernetes-runner.mjs';
 
 process.env.OCR_ALLOWED_OWNERS = 'o,acme';
 
-test('Docker job names isolate provider and same-time manual instructions without changing Kubernetes identity', () => {
+test('Docker and Kubernetes names isolate same-time manual instructions', () => {
   const args = { repo: 'o/r', pr: 7, base: 'main', head: 'a'.repeat(40), manual: true, now: 123,
     cfg: { runner: 'docker' } };
   const first = buildJob({ ...args, instruction: 'security' });
@@ -35,7 +35,7 @@ test('Docker job names isolate provider and same-time manual instructions withou
   assert.notEqual(first.name, buildJob({ ...args, instruction: 'security', provider: 'gitea' }).name);
   assert.equal(first.name, buildJob({ ...args, instruction: 'security' }).name);
   const kubernetes = { ...args, cfg: { runner: 'kubernetes' } };
-  assert.equal(buildJob({ ...kubernetes, instruction: 'security' }).name, buildJob({ ...kubernetes, instruction: 'performance' }).name);
+  assert.notEqual(buildJob({ ...kubernetes, instruction: 'security' }).name, buildJob({ ...kubernetes, instruction: 'performance' }).name);
 });
 
 test('human review comments acknowledge only durable admission; reaction failures never replay work', async t => {

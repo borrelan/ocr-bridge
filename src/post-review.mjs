@@ -73,9 +73,21 @@ const safeMarkdown = (value) => String(value ?? '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const safeInline = (value) => safeMarkdown(value).replace(/[\r\n]/g, ' ')
   .replace(/`/g, '&#96;').replace(/\|/g, '&#124;');
+const backticks = (text, minimum) => {
+  let width = minimum;
+  for (const run of text.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1);
+  return '`'.repeat(width);
+};
+const codeSpan = value => {
+  const text = String(value ?? '').replace(/[\r\n]/g, ' ');
+  if (/<!--\s*ocr-/i.test(text)) return safeInline(text);
+  const fence = backticks(text, 1);
+  const pad = /^`|`$/.test(text) || (/^ .* $/.test(text) && /[^ ]/.test(text)) ? ' ' : '';
+  return fence + pad + text + pad + fence;
+};
 const codeBlock = (value, language = '') => {
   const text = String(value);
-  const fence = '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((match) => match[0].length + 1)));
+  const fence = backticks(text, 3);
   return `${fence}${language}\n${text}\n${fence}`;
 };
 const validSha = (value) => /^[0-9a-f]{7,40}$/i.test(String(value || ''));
@@ -306,9 +318,9 @@ const identityLines = (context) => {
   const mode = ['full', 'incremental', 'scoped', 'carried'].includes(context.OCR_REVIEW_MODE)
     ? context.OCR_REVIEW_MODE : 'unknown';
   return [
-    `Reviewed head: \`${safeInline(head)}\` · Base: \`${safeInline(base)}\``,
-    `Requested head: \`${safeInline(context.HEAD_SHA || 'unknown')}\``,
-    `Range: \`${safeInline(from)}...${safeInline(head)}\` · Mode: ${mode}`,
+    `Reviewed head: ${codeSpan(head)} · Base: ${codeSpan(base)}`,
+    `Requested head: ${codeSpan(context.HEAD_SHA || 'unknown')}`,
+    `Range: ${codeSpan(from + '...' + head)} · Mode: ${mode}`,
   ];
 };
 
@@ -334,8 +346,7 @@ export const buildSummary = ({
   const notices = Array.isArray(data.warnings) ? data.warnings : [];
   const quick = context.OCR_REVIEW_DEPTH === 'quick' || notices.some(w => w?.type === 'quick_review');
   const concise = context.OCR_LIFECYCLE_DIR && Number.isSafeInteger(open) && status === 'Complete'
-    && !publicationWarnings.length && !failed.length && !unavailableFilters(data).length
-    && !notices.some(w => !['quick_review', 'investigation_needed'].includes(w?.type));
+    && !publicationWarnings.length && !failed.length && !unavailableFilters(data).length;
   if (concise) {
     const scope = context.OCR_REVIEW_MODE === 'full' ? '' : ' incremental';
     const title = open ? `${open} open finding${open === 1 ? '' : 's'}` : 'No open findings';
@@ -377,36 +388,36 @@ export const buildSummary = ({
     }
     if (data.llm?.model && status !== 'Skipped') {
       const cached = Number(summary.cache_read_tokens || 0);
-      lines.push('', `<sub>model \`${safeInline(data.llm.model)}\` · ${safeInline(summary.total_tokens ?? '?')} tokens`
+      lines.push('', `<sub>model ${codeSpan(data.llm.model)} · ${safeInline(summary.total_tokens ?? '?')} tokens`
         + `${cached ? ` (${safeInline(cached)} cached)` : ''} · ${safeInline(summary.elapsed ?? '?')}</sub>`);
     }
     if (incomplete.length > 0) {
       lines.push('', '<details><summary>Not reviewed</summary>', '');
       for (const item of incomplete.slice(0, MAX_DETAILS)) {
         const why = [item.classification, item.reason].filter(Boolean).join(': ');
-        lines.push(`- \`${safeInline(item.path)}\`${why ? ` — ${safeMarkdown(why)}` : ''}`);
+        lines.push(`- ${codeSpan(item.path)}${why ? ` — ${safeMarkdown(why)}` : ''}`);
       }
       if (incomplete.length > MAX_DETAILS) lines.push(`- …and ${incomplete.length - MAX_DETAILS} more`);
       lines.push('', '</details>');
     }
-    const warnings = [...notices.filter(w => !['quick_review', 'investigation_needed'].includes(w?.type)), ...publicationWarnings];
-    if (warnings.length > 0) {
-      lines.push('', '<details><summary>Reviewer warnings</summary>', '');
-      for (const warning of warnings.slice(0, MAX_DETAILS)) {
-        const where = warning.file ? `\`${safeInline(warning.file)}\` — ` : '';
-        const message = warning.code === 'review_execution_failed'
-          ? 'Review execution failed; retained logs are available to the operator.'
-          : warning.message || 'unknown warning';
-        lines.push(`- ${where}${safeMarkdown(message)}`);
-      }
-      if (warnings.length > MAX_DETAILS) lines.push(`- …and ${warnings.length - MAX_DETAILS} more`);
-      lines.push('', '</details>');
+  }
+  const warnings = [...notices.filter(w => !['quick_review', 'investigation_needed'].includes(w?.type)), ...publicationWarnings];
+  if (warnings.length > 0) {
+    lines.push('', '<details><summary>Reviewer warnings</summary>', '');
+    for (const warning of warnings.slice(0, MAX_DETAILS)) {
+      const where = warning.file ? `${codeSpan(warning.file)} — ` : '';
+      const message = warning.code === 'review_execution_failed'
+        ? 'Review execution failed; retained logs are available to the operator.'
+        : warning.message || 'unknown warning';
+      lines.push(`- ${where}${safeMarkdown(message)}`);
     }
+    if (warnings.length > MAX_DETAILS) lines.push(`- …and ${warnings.length - MAX_DETAILS} more`);
+    lines.push('', '</details>');
   }
   if (failed.length > 0) {
     lines.push('', '<details><summary>Findings the reviewer could not place inline</summary>', '');
     for (const item of failed) {
-      lines.push(`#### \`${safeInline(item.path)}:${safeInline(item.line ?? 'unknown')}\``, '',
+      lines.push(`#### ${codeSpan(item.path + ':' + (item.line ?? 'unknown'))}`, '',
         item.finding ? commentBody(item.finding, { style }).replace(FINGERPRINT_RE, '').trimEnd()
           : safeMarkdown(String(item.body).replace(FINGERPRINT_RE, '').trimEnd()).replace(/&amp;(lt|gt|amp);/g, '&$1;'), '');
     }
@@ -418,7 +429,7 @@ export const buildSummary = ({
       : 'Additional findings (low-severity inline limit and configured routes)' : 'Additional findings';
     lines.push('', `<details><summary>${title}</summary>`, '');
     for (const finding of deferred) {
-      lines.push(`#### \`${safeInline(finding.path)}:${safeInline(finding.start_line ?? finding.end_line ?? 'unknown')}\``, '',
+      lines.push(`#### ${codeSpan(finding.path + ':' + (finding.start_line ?? finding.end_line ?? 'unknown'))}`, '',
         commentBody(finding, { style }), '');
     }
     lines.push('</details>');
@@ -756,7 +767,7 @@ export async function main() {
       const outcome = await publishGithubLifecycle({ api, token, context, data, style,
         findings: { selected, deferred, admitted, excluded, duplicates },
         checkpoint: checkpointFrom(data), round, nitsSummaryOnly,
-        format: { finding: finding => commentBody(finding, { provider, style }),
+        format: { codeSpan, finding: finding => commentBody(finding, { provider, style }),
           inline: finding => toInlineComments([finding], { provider, style }),
           summary: buildSummary, context: process.env } });
       await sendReport({ repo, pr: Number(pr), status: receiverStatus,

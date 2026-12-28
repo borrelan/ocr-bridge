@@ -276,6 +276,11 @@ function importLegacy(ledger, comments, context, warn) {
         finding.severity = prose.startsWith('Important') ? 'high' : 'low';
         prose = prose.replace(/^(Important|Nit) — /, '');
       }
+      const demotion = extended && /\n\nOriginal severity: (high|critical) \(configured rubric\)\.$/i.exec(prose);
+      if (demotion) {
+        finding.demoted_from = demotion[1];
+        prose = prose.slice(0, demotion.index);
+      }
       const suggestion = /\n\n(`{3,})suggestion\n([\s\S]*)\n\1$/.exec(prose);
       if (suggestion) {
         finding.suggestion_code = suggestion[2];
@@ -286,8 +291,8 @@ function importLegacy(ledger, comments, context, warn) {
         finding.existing_code = evidence[2];
         prose = prose.slice(0, evidence.index);
       }
-      finding.content = prose.replace(/&lt;|&gt;|&amp;|<|>/g, token =>
-        ({ '&lt;': '<', '&gt;': '>', '&amp;': '&', '<': '&lt;', '>': '&gt;' })[token]);
+      finding.content = prose.replace(/&lt;|&gt;|&amp;/g, token =>
+        ({ '&lt;': '<', '&gt;': '>', '&amp;': '&' })[token]);
       if (positive(comment.line)) {
         finding.start_line = positive(comment.start_line) && comment.start_line <= comment.line ? comment.start_line : comment.line;
         finding.end_line = comment.line;

@@ -1404,3 +1404,25 @@ test('unplaced suggestions and evidence retain code bytes through failed publica
   assert.ok(publishedSummary(api).includes(code));
   assert.equal(commentBody(f, { style: 'extended' }).split(code).length, 3);
 });
+
+test('report paths use literal code spans across warnings, missing coverage and finding routes', () => {
+  const file = 'a&b|<x>``file.py';
+  const f = finding({ path: file });
+  const text = renderReport(reportData([f], { status: 'partial', warnings: [{ file, message: 'check' }],
+    manifest: { coverage: { failed: [{ path: file, classification: 'timeout' }] } } }),
+  { deferred: [f], failed: [{ path: file, line: 3, finding: f }] });
+  assert.equal(text.split('```' + file + '```').length, 3);
+  assert.equal(text.split('```' + file + ':3```').length, 3);
+  assert.doesNotMatch(text, /a&amp;b|&#124;/);
+  const edge = renderReport(reportData([], { warnings: [{ file: '`edge`', message: 'check' }] }));
+  assert.ok(edge.includes('`` `edge` ``'));
+});
+
+test('a nonblocking warning keeps the compact summary and retained diagnostic', () => {
+  const text = renderReport(reportData([], { llm: { model: 'model' },
+    warnings: [{ type: 'ordinary', message: 'Preserve warning' }] }), {
+    open: 0, style: 'extended', context: { OCR_LIFECYCLE_DIR: '/private', OCR_REVIEW_DEPTH: 'quick', OCR_REVIEWED_HEAD: 'a'.repeat(40) } });
+  assert.match(text, /No open findings/);
+  assert.match(text, /Preserve warning/);
+  assert.doesNotMatch(text, /Severity|admitted|tokens|Behavior walkthrough/);
+});

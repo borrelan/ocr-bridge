@@ -1,4 +1,5 @@
 // Upstream Kubernetes execution, kept independent of the optional Docker runner.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 
 const slug = (value) => String(value).toLowerCase().replace(/[^a-z0-9-]+/g, '-')
@@ -21,11 +22,10 @@ function exactEnv(env, name) {
     ? entries[0].value : undefined;
 }
 
-function cancellationOwned(job, target, namespace) {
+function ownedRequestStem(job, target, namespace) {
   const meta = job?.metadata, status = job?.status || {};
   if (!meta || meta.namespace !== namespace || meta.deletionTimestamp != null
     || typeof meta.name !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(meta.name)
-    || !meta.name.startsWith(`ocr-${slug(target.repo.replace('/', '-'))}-${target.pr}-`.slice(0, 63))
     || typeof meta.uid !== 'string' || !meta.uid || typeof meta.resourceVersion !== 'string' || !meta.resourceVersion
     || meta.labels?.['app.kubernetes.io/name'] !== 'ocr-job'
     || meta.labels['ocr/repo'] !== slug(target.repo) || meta.labels['ocr/pr'] !== String(target.pr)
@@ -36,14 +36,41 @@ function cancellationOwned(job, target, namespace) {
   const containers = template?.spec?.containers;
   if (template?.metadata?.labels?.['app.kubernetes.io/name'] !== 'ocr-job'
     || !Array.isArray(containers) || containers.length !== 1 || containers[0]?.name !== 'review') return false;
-  const env = containers[0].env, repo = exactEnv(env, 'REPO');
-  return typeof repo === 'string' && repo.toLowerCase() === target.repo
-    && exactEnv(env, 'PR_NUMBER') === String(target.pr) && exactEnv(env, 'GIT_PROVIDER') === target.provider;
+  const env = containers[0].env;
+  const request = requestFromEnv(env, target);
+  if (!request || (env.some(e => e?.name === 'OCR_JOB_NAME') && exactEnv(env, 'OCR_JOB_NAME') !== meta.name)) return false;
+  const stem = kubernetesJobName(request);
+  const legacy = `ocr-${slug(target.repo)}-${target.pr}-${request.head.slice(0, 7)}`;
+  if (matchesName(meta.name, stem, request.manual) || matchesName(meta.name, legacy, request.manual)
+    || (legacy.length >= 63 && meta.name === legacy.slice(0, 63))) return stem;
+  return false;
 }
 
-export function kubernetesJobName(repo, pr, head, manual = false, now = Date.now()) {
-  const stem = `ocr-${slug(repo.replace('/', '-'))}-${pr}-${head.slice(0, 7)}`;
-  return (manual ? `${stem}-${now.toString(36)}` : stem).slice(0, 63);
+function matchesName(name, stem, manual) {
+  return typeof name === 'string' && name.length <= 63 && (manual
+    ? name.startsWith(stem + '-') && /^[a-z0-9]+$/.test(name.slice(stem.length + 1))
+    : name === stem);
+}
+
+function requestFromEnv(env, target) {
+  if (exactEnv(env, 'REPO')?.toLowerCase() !== target.repo || exactEnv(env, 'PR_NUMBER') !== String(target.pr)
+    || exactEnv(env, 'GIT_PROVIDER') !== target.provider) return null;
+  const head = exactEnv(env, 'HEAD_SHA'), base = exactEnv(env, 'BASE_REF');
+  const optional = key => env.some(e => e?.name === key) ? exactEnv(env, key) : '';
+  const instruction = optional('OCR_INSTRUCTION'), manual = optional('OCR_MANUAL_REVIEW'), full = optional('OCR_FORCE_FULL');
+  if (!base || !/^[a-f0-9]{40}$/i.test(head || '') || instruction === undefined
+    || !['', 'true'].includes(manual) || !['', 'true'].includes(full)) return null;
+  return { ...target, base, head, instruction, manual: manual === 'true', forceFull: full === 'true' };
+}
+
+export function kubernetesJobName({ provider, repo, pr, base, head, instruction = '', forceFull = false }, now) {
+  const identity = JSON.stringify([provider, repo.toLowerCase(), pr, base, head.toLowerCase(), instruction, forceFull]);
+  const digest = crypto.createHash('sha256').update(identity).digest('hex').slice(0, 24);
+  // Reserve the entire digest and manual retry suffix even for long PR numbers.
+  const suffixBudget = 1 + Number.MAX_SAFE_INTEGER.toString(36).length;
+  const label = slug(repo).slice(0, 63 - suffixBudget - `ocr--${pr}-${digest}`.length);
+  const stem = `ocr-${label}-${pr}-${digest}`;
+  return now === undefined ? stem : `${stem}-${now.toString(36)}`;
 }
 
 export function buildKubernetesJob(job, cfg, credentials = {}) {
@@ -113,9 +140,12 @@ export class KubernetesRunner {
   }
 
   async enqueue(job) {
-    const manual = exactEnv(job.env, 'OCR_MANUAL_REVIEW') === 'true';
-    const name = kubernetesJobName(job.repo, job.pr, job.head, manual);
     const target = prTarget({ ...job, provider: exactEnv(job.env, 'GIT_PROVIDER') });
+    const request = requestFromEnv(job.env, target);
+    const { name } = job;
+    if (!request || request.head !== job.head || !matchesName(name, kubernetesJobName(request), request.manual)) {
+      throw Object.assign(new Error('Invalid review Job identity'), { code: 'invalid_job_identity' });
+    }
     return this.withPR(target, async () => {
       let credentials;
       try { credentials = await this.resolveEnv(job); }
@@ -123,8 +153,11 @@ export class KubernetesRunner {
         if (error?.code === 'pr_closed') return { created: false, name, cancelled: true };
         throw error;
       }
+      // Serialize the final check with creation, including timestamped manual retries.
+      const active = await this.activeName(target, request);
+      if (active) return { created: false, name: active };
       const result = await this.request('', { method: 'POST',
-        body: JSON.stringify(buildKubernetesJob({ ...job, name }, this.cfg, credentials)),
+        body: JSON.stringify(buildKubernetesJob(job, this.cfg, credentials)),
       });
       return { name, created: !result.alreadyExists };
     });
@@ -137,42 +170,52 @@ export class KubernetesRunner {
     }
     return this.withPR(target, async () => {
       if (!await confirm()) return { cancelled: 0 };
-      let cancelled = 0, continuation = '';
-      const seen = new Set();
-      do {
-        const query = new URLSearchParams({ labelSelector:
-          `app.kubernetes.io/name=ocr-job,ocr/repo=${slug(target.repo)},ocr/pr=${target.pr}`, limit: '100' });
-        if (continuation) query.set('continue', continuation);
-        const page = await this.request(`?${query}`, { signal: AbortSignal.timeout(10000) });
-        if (!Array.isArray(page?.items) || (page.metadata?.continue != null && typeof page.metadata.continue !== 'string')) {
-          throw Object.assign(new Error('Invalid Kubernetes Job list'), { code: 'kubernetes_list_invalid' });
-        }
-        for (const job of page.items) {
-          if (!cancellationOwned(job, target, this.cfg.namespace)) continue;
-          const { name, uid, resourceVersion } = job.metadata;
-          const result = await this.request(`/${encodeURIComponent(name)}`, { method: 'DELETE',
-            signal: AbortSignal.timeout(10000), body: JSON.stringify({ propagationPolicy: 'Foreground',
-              preconditions: { uid, resourceVersion } }),
-          });
-          if (result !== null) cancelled++;
-        }
-        continuation = page.metadata?.continue || '';
-        if (continuation && seen.has(continuation)) {
-          throw Object.assign(new Error('Invalid Kubernetes pagination'), { code: 'kubernetes_list_invalid' });
-        }
-        seen.add(continuation);
-      } while (continuation);
+      let cancelled = 0;
+      for await (const { job } of this.activeJobs(target)) {
+        const { name, uid, resourceVersion } = job.metadata;
+        const result = await this.request(`/${encodeURIComponent(name)}`, { method: 'DELETE',
+          signal: AbortSignal.timeout(10000), body: JSON.stringify({ propagationPolicy: 'Foreground',
+            preconditions: { uid, resourceVersion } }),
+        });
+        if (result !== null) cancelled++;
+      }
       return { cancelled };
     });
   }
 
-  async inFlight(repo, pr, head) {
-    const job = await this.request(`/${kubernetesJobName(repo, pr, head)}`);
-    if (!job) return false;
-    const status = job.status || {};
-    return !(status.succeeded > 0 || status.failed > 0 || (status.conditions || []).some(
-      (condition) => ['Complete', 'Failed'].includes(condition.type) && condition.status === 'True',
-    ));
+  async *activeJobs(target) {
+    let continuation = '';
+    const seen = new Set();
+    do {
+      const query = new URLSearchParams({ labelSelector:
+        `app.kubernetes.io/name=ocr-job,ocr/repo=${slug(target.repo)},ocr/pr=${target.pr}`, limit: '100' });
+      if (continuation) query.set('continue', continuation);
+      const page = await this.request(`?${query}`, { signal: AbortSignal.timeout(10000) });
+      if (!Array.isArray(page?.items) || (page.metadata?.continue != null && typeof page.metadata.continue !== 'string')) {
+        throw Object.assign(new Error('Invalid Kubernetes Job list'), { code: 'kubernetes_list_invalid' });
+      }
+      for (const job of page.items) {
+        const stem = ownedRequestStem(job, target, this.cfg.namespace);
+        if (stem) yield { job, stem };
+      }
+      continuation = page.metadata?.continue || '';
+      if (continuation && seen.has(continuation)) {
+        throw Object.assign(new Error('Invalid Kubernetes pagination'), { code: 'kubernetes_list_invalid' });
+      }
+      seen.add(continuation);
+    } while (continuation);
+  }
+
+  async activeName(target, input) {
+    const stem = kubernetesJobName(input);
+    for await (const active of this.activeJobs(target)) {
+      if (active.stem === stem) return active.job.metadata.name;
+    }
+  }
+
+  async inFlight(repo, pr, head, request) {
+    const target = prTarget({ repo, pr, provider: request.provider });
+    return Boolean(await this.activeName(target, { ...request, ...target, head }));
   }
 
   /** @param {string} name @returns {Promise<null|{repo:string,provider:string,launchToken:string}>} */

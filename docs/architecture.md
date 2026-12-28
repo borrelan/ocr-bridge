@@ -17,7 +17,9 @@
    serialized cancellation owner so a
    late delivery does not cancel a reopened PR. Merges use that same event.
 5. **Create the Job.** A `batch/v1` Job is named
-   `ocr-<owner>-<repo>-<pr>-<sha7>` (manual runs get a timestamp suffix). A
+   `ocr-<repo-label>-<pr>-<digest>` (manual runs get a timestamp suffix).
+   The digest covers provider, repository, PR, base, full head SHA, instructions
+   and the full-review flag. Only the repository label may be shortened. A
    duplicate delivery hits `409 AlreadyExists`, which is a no-op.
 6. **Run.** The Job clones the repo, fetches `refs/pull/<n>/head`, runs
    `ocr review --from <base> --to <head> --format json`, then posts.

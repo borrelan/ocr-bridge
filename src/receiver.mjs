@@ -330,11 +330,15 @@ export function buildReviewJob({
     || typeof base !== 'string' || !base || base.length > 255 || /[\x00-\x20\x7f]/.test(base)) {
     throw new Error('Invalid review repository, pull request, commit or base ref');
   }
-  const identity = cfg.runner === 'docker' ? JSON.stringify([provider, repo.toLowerCase(), pr, base, head.toLowerCase(), manual ? instruction || '' : null, ...(forceFull ? ['full'] : [])])
-    : `${repo}#${pr}:${base}:${head}`;
-  const digest = crypto.createHash('sha256').update(identity).digest('hex').slice(0, 24);
-  const stem = `ocr-${slug(repo).slice(0, 20)}-${pr}-${digest}`;
-  const name = (manual ? `${stem}-${now.toString(36)}` : stem).slice(0, 63);
+  let name;
+  if (cfg.runner === 'docker') {
+    const identity = JSON.stringify([provider, repo.toLowerCase(), pr, base, head.toLowerCase(), manual ? instruction || '' : null, ...(forceFull ? ['full'] : [])]);
+    const digest = crypto.createHash('sha256').update(identity).digest('hex').slice(0, 24);
+    const stem = `ocr-${slug(repo).slice(0, 20)}-${pr}-${digest}`;
+    name = (manual ? `${stem}-${now.toString(36)}` : stem).slice(0, 63);
+  } else {
+    name = kubernetesJobName({ provider, repo, pr, base, head, instruction, forceFull }, manual ? now : undefined);
+  }
 
   const giteaUrl = parseHttpUrl(cfg.giteaApiUrl);
   const git = provider === 'gitea'
@@ -403,7 +407,6 @@ export function buildReviewJob({
 export function buildJob(args) {
   const cfg = args.cfg || config();
   const job = buildReviewJob({ ...args, cfg });
-  job.name = kubernetesJobName(args.repo, args.pr, args.head, args.manual, args.now);
   return buildKubernetesJob(job, cfg, args.token ? { GIT_TOKEN: args.token } : {});
 }
 
@@ -615,7 +618,7 @@ async function handle(provider, event, payload, runner) {
         });
       } catch (error) { log('review acknowledgment failed', error.code || error.name || 'error'); }
     };
-    if (await runner.inFlight(repo, number, pr.head.sha, { provider, manual: true, forceFull: parsed.forceFull, instruction: parsed.instruction || '' })) {
+    if (await runner.inFlight(repo, number, pr.head.sha, { provider, base: pr.base.ref, manual: true, forceFull: parsed.forceFull, instruction: parsed.instruction || '' })) {
       metrics.ignored += 1;
       log('review already running for', repo, `#${number}`, pr.head.sha.slice(0, 7));
       await acknowledge();

@@ -5,12 +5,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { KubernetesRunner, buildKubernetesJob, kubernetesJobName } from './kubernetes-runner.mjs';
+import { KubernetesRunner, buildKubernetesJob } from './kubernetes-runner.mjs';
 import {
   verifySignature,
   verifyGiteaSignature,
   parseCommand,
-  buildJob,
+  buildJob, buildReviewJob,
   buildBackground,
   BACKGROUND_LIMIT,
   parseCheckpoint,
@@ -23,22 +23,92 @@ import {
 } from './receiver.mjs';
 
 const target = { provider: 'github', repo: 'Owner/Repo', pr: 7 };
-const cancellationInput = () => ({ ...target, head: 'abcdef1234567', env: [
-  { name: 'REPO', value: target.repo }, { name: 'PR_NUMBER', value: String(target.pr) },
-  { name: 'GIT_PROVIDER', value: target.provider },
-] });
-function cancellableJob() {
+const cancellationInput = () => buildReviewJob({ ...target, base: 'main', head: 'abcdef1'.padEnd(40, '0') });
+function cancellableJob(manual = false) {
   const input = cancellationInput();
-  const job = buildKubernetesJob({ ...input, name: kubernetesJobName(input.repo, input.pr, input.head) },
-    { namespace: 'ocr', jobImage: 'fixture' });
+  const name = 'ocr-owner-repo-7-abcdef1' + (manual ? '-manual' : '');
+  if (manual) input.env.push({ name: 'OCR_MANUAL_REVIEW', value: 'true' });
+  const job = buildKubernetesJob({ ...input, name }, { namespace: 'ocr', jobImage: 'fixture' });
   Object.assign(job.metadata, { uid: 'original-uid', resourceVersion: '42' });
   return job;
 }
 
+test('Kubernetes enqueue and inFlight isolate requests and allow completed manual retries', async () => {
+  const cfg = { runner: 'kubernetes', namespace: 'ocr', jobImage: 'fixture' };
+  const args = { ...target, cfg, base: 'main', head: 'a'.repeat(40), now: 123 };
+  const runner = new KubernetesRunner(cfg, async () => ({ GIT_TOKEN: 'launch' }));
+  const jobs = new Map();
+  runner.request = async (suffix, options = {}) => {
+    if (options.method === 'POST') {
+      const job = JSON.parse(options.body);
+      const { name } = job.metadata;
+      if (jobs.has(name)) return { alreadyExists: true };
+      Object.assign(job.metadata, { uid: name, resourceVersion: '1' });
+      jobs.set(name, job);
+      return {};
+    }
+    if (options.method === 'DELETE') { jobs.delete(suffix.slice(1)); return {}; }
+    return suffix.startsWith('?') ? { items: [...jobs.values()] } : jobs.get(suffix.slice(1));
+  };
+  const active = input => runner.inFlight(input.repo, input.pr, input.head, input);
+  const submit = input => runner.enqueue(buildReviewJob(input));
+  for (const change of [{}, { head: 'a'.repeat(39) + 'b' }, { provider: 'gitea' }, { base: 'next' },
+    { repo: 'owner/other' }, { pr: 8 }, { manual: true, instruction: 'focus' }, { manual: true, forceFull: true }]) {
+    const input = { ...args, ...change };
+    assert.equal(await active(input), false);
+    const { name, created } = await submit(input);
+    assert.equal(created, true);
+    assert.equal(name, buildJob(input).metadata.name);
+    assert.equal(name, buildReviewJob(input).name);
+    const env = jobs.get(name).spec.template.spec.containers[0].env;
+    assert.equal(env.find(e => e.name === 'OCR_JOB_NAME').value, name);
+    assert.equal(env.find(e => e.name === 'GIT_TOKEN').value, 'launch');
+    assert.equal(await active(input), true);
+  }
+  assert.equal(await active({ ...args, manual: true }), true);
+  const long = { ...args, repo: 'owner/' + 'r'.repeat(70), pr: Number.MAX_SAFE_INTEGER };
+  const manual = await submit({ ...long, manual: true, now: Number.MAX_SAFE_INTEGER });
+  assert.ok(manual.created && manual.name.length <= 63);
+  assert.deepEqual(await submit(long), { name: manual.name, created: false });
+  assert.deepEqual(await runner.cancelPR(long), { cancelled: 1 });
+  const tampered = buildReviewJob(args);
+  tampered.env.push({ name: 'OCR_INSTRUCTION', value: 'different' });
+  await assert.rejects(runner.enqueue(tampered), { code: 'invalid_job_identity' });
+  const full = { ...args, manual: true, forceFull: true, now: 124 };
+  const duplicate = await submit(full);
+  assert.equal(duplicate.created, false);
+  jobs.get(duplicate.name).status = { succeeded: 1 };
+  assert.equal(await active(full), false);
+  const retry = await submit(full);
+  assert.equal(retry.created, true);
+  assert.notEqual(retry.name, duplicate.name);
+  assert.deepEqual(await runner.cancelPR(target), { cancelled: 5 });
+  assert.equal(jobs.size, 4);
+});
+
+test('legacy Jobs require exact request ownership and cannot mask a full review', async () => {
+  const runner = new KubernetesRunner({});
+  const legacy = cancellableJob();
+  const env = legacy.spec.template.spec.containers[0].env;
+  env.splice(env.findIndex(e => e.name === 'OCR_JOB_NAME'), 1);
+  runner.request = async (suffix, options = {}) => {
+    assert.equal(options.method, undefined);
+    return suffix.startsWith('?') ? { items: [legacy] } : legacy;
+  };
+  const { repo, pr, head } = cancellationInput();
+  const request = { provider: 'github', base: 'main', manual: true };
+  assert.equal(await runner.inFlight(repo, pr, head, request), true);
+  assert.equal(await runner.inFlight(repo, pr, head, { ...request, forceFull: true }), false);
+  assert.equal(await runner.inFlight(repo, pr, head.slice(0, -1) + '1', request), false);
+  legacy.metadata.name = 'ocr-owner-repo-7-9999999';
+  assert.equal(await runner.inFlight(repo, pr, head, request), false);
+  assert.deepEqual(await runner.cancelPR(target), { cancelled: 0 });
+});
+
 test('Kubernetes cancelPR checks exact ownership, paginates, and fences native deletion', async () => {
   const runner = new KubernetesRunner({ namespace: 'ocr' }, async () => ({}));
-  const first = cancellableJob(), second = cancellableJob();
-  second.metadata.name += '-manual'; second.metadata.uid = 'second-uid';
+  const first = cancellableJob(), second = cancellableJob(true);
+  second.metadata.uid = 'second-uid';
   const requests = [];
   runner.request = async (suffix, options = {}) => {
     requests.push({ suffix, ...options });
@@ -140,11 +210,11 @@ test('Kubernetes serializes same-PR enqueue/cancel and closed preflight never PO
   const cancel = runner.cancelPR({ ...target, repo: 'owner/repo' });
   await Promise.resolve(); assert.deepEqual(calls, []);
   release(); await enqueue; await cancel;
-  assert.deepEqual(calls, ['POST', 'GET']);
+  assert.deepEqual(calls, ['GET', 'POST', 'GET']);
   runner.resolveEnv = async () => { throw Object.assign(new Error('closed'), { code: 'pr_closed' }); };
   const closed = await runner.enqueue(cancellationInput());
-  assert.deepEqual(closed, { created: false, name: kubernetesJobName(target.repo, target.pr, 'abcdef1234567'), cancelled: true });
-  assert.deepEqual(calls, ['POST', 'GET']);
+  assert.deepEqual(closed, { created: false, name: cancellationInput().name, cancelled: true });
+  assert.deepEqual(calls, ['GET', 'POST', 'GET']);
 });
 
 test('Kubernetes cancellation-first fencing prevents queued closed enqueue from posting', async () => {
@@ -176,7 +246,7 @@ test('Kubernetes confirms current closed authority only after acquiring the same
   const runner = new KubernetesRunner({ namespace: 'ocr' }, async () => { entered(); await gate; return {}; });
   runner.request = async (_, options = {}) => {
     methods.push(options.method || 'GET');
-    return options.method === 'POST' ? {} : { items: [cancellableJob()], metadata: {} };
+    return options.method === 'POST' ? {} : { items: [], metadata: {} };
   };
   const enqueue = runner.enqueue(cancellationInput()); await started;
   const cancel = runner.cancelPR(target, async () => { confirmations++; return closed; });
@@ -185,7 +255,7 @@ test('Kubernetes confirms current closed authority only after acquiring the same
   closed = false; release(); await enqueue;
   assert.deepEqual(await cancel, { cancelled: 0 });
   assert.equal(confirmations, 1);
-  assert.deepEqual(methods, ['POST'], 'reopened PR must cause no list or deletion');
+  assert.deepEqual(methods, ['GET', 'POST'], 'reopened PR must cause no cancellation list or deletion');
 });
 
 test('Kubernetes rejects invalid or unknown cancellation confirmation before any native mutation', async () => {
@@ -221,7 +291,7 @@ test('job spec: webhook dedupe name vs manual suffix, env contract', () => {
   const base = { repo: 'o/r', pr: 7, base: 'main', head: 'abcdef1234'.padEnd(40, '0'), token: 't', cfg };
 
   const webhook = buildJob({ ...base, now: 1000 });
-  assert.equal(webhook.metadata.name, 'ocr-o-r-7-abcdef1');
+  assert.match(webhook.metadata.name, /^ocr-o-r-7-[a-f0-9]{24}$/);
   assert.equal(webhook.metadata.namespace, 'ocr');
   assert.equal(webhook.spec.backoffLimit, 0);
 
@@ -233,7 +303,7 @@ test('job spec: webhook dedupe name vs manual suffix, env contract', () => {
     prBody: 'Closes #1',
     now: 1000,
   });
-  assert.match(manual.metadata.name, /^ocr-o-r-7-abcdef1-/);
+  assert.match(manual.metadata.name, /^ocr-o-r-7-[a-f0-9]{24}-rs$/);
 
   const env = Object.fromEntries(
     manual.spec.template.spec.containers[0].env.map((item) => [item.name, item.value]),
@@ -287,8 +357,9 @@ test('job spec: gitea provider wires clone host and api env', () => {
   assert.equal(env.GIT_TOKEN, 'pat');
 });
 
-test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async () => {
+test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-gitea-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const tokenPath = path.join(dir, 'token');
   fs.writeFileSync(tokenPath, 'sa-token');
 
@@ -310,17 +381,22 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
   });
   const k8s = http.createServer((req, res) => {
     if (req.method === 'GET') {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end('{"message":"not found"}');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ items: jobs }));
       return;
     }
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
-      jobs.push(JSON.parse(body));
+      const job = JSON.parse(body);
+      Object.assign(job.metadata, { uid: job.metadata.name, resourceVersion: '1' });
+      jobs.push(job);
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end('{}');
     });
+  });
+  t.after(() => {
+    for (const server of [gitea, k8s]) { server.close(); server.closeAllConnections(); }
   });
   await new Promise((resolve) => gitea.listen(0, '127.0.0.1', resolve));
   await new Promise((resolve) => k8s.listen(0, '127.0.0.1', resolve));
@@ -345,6 +421,7 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
   resetMetrics();
 
   const receiver = createServer();
+  t.after(() => { receiver.close(); receiver.closeAllConnections(); });
   await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
   const send = async (event, payload) => {
     const raw = JSON.stringify(payload);
@@ -378,26 +455,19 @@ test('gitea webhook -> Job (pull_request_sync + issue_comment gating)', async ()
     repository: { full_name: 'acme/widgets' },
     comment: { body: '/review', user: { login: 'outsider' } },
   });
-  await send('issue_comment', {
-    action: 'created',
-    is_pull: true,
-    issue: { number: 9 },
-    repository: { full_name: 'acme/widgets' },
-    comment: { body: '/review', user: { login: 'alice' } },
-  });
-
-  for (let i = 0; i < 100 && jobs.length < 2; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  for (const body of ['/review', '/review --full', '/review --full']) {
+    const response = await send('issue_comment', {
+      action: 'created', is_pull: true, issue: { number: 9 },
+      repository: { full_name: 'acme/widgets' }, comment: { body, user: { login: 'alice' } },
+    });
+    assert.equal(response.status, 202);
   }
-  receiver.close();
-  gitea.close();
-  k8s.close();
-
-  assert.equal(jobs.length, 2, 'one sync job + one trusted manual job');
-  assert.equal(jobs[0].metadata.name, 'ocr-acme-widgets-9-beef123');
+  assert.equal(jobs.length, 2, 'plain review joins sync and duplicate full review joins manual');
+  assert.match(jobs[0].metadata.name, /^ocr-acme-widgets-9-[a-f0-9]{24}$/);
   const env = Object.fromEntries(
     jobs[1].spec.template.spec.containers[0].env.map((item) => [item.name, item.value]),
   );
+  assert.equal(env.OCR_FORCE_FULL, 'true');
   assert.equal(env.GIT_PROVIDER, 'gitea');
   assert.equal(env.GIT_TOKEN, 'pat');
   assert.equal(env.GITEA_BOT_LOGIN, 'alice', 'optional login resolved from authenticated provider');
@@ -517,8 +587,8 @@ test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async t => {
   });
   const k8s = http.createServer((req, res) => {
     if (req.method === 'GET') {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end('{"message":"not found"}');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ items: [] }));
       return;
     }
     let body = '';
@@ -594,7 +664,7 @@ test('webhook -> Job end to end (mock GitHub + mock Kubernetes)', async t => {
 
   assert.equal(jobs.length, 1, 'created exactly one Job');
   const job = jobs[0];
-  assert.equal(job.metadata.name, 'ocr-o-r-7-abcdef1');
+  assert.match(job.metadata.name, /^ocr-o-r-7-[a-f0-9]{24}$/);
   const env = Object.fromEntries(
     job.spec.template.spec.containers[0].env.map((item) => [item.name, item.value]),
   );

@@ -480,3 +480,20 @@ test('extended legacy evidence and suggestions stay separate from prose', async 
   assert.equal(imported.existing_code, f.existing_code);
   assert.equal(imported.suggestion_code, f.suggestion_code);
 });
+
+test('demoted legacy reports round-trip prose, embedded fences and literal entities', async t => {
+  const { state, publish } = await scenario(t);
+  for (const [i, codes] of [{ existing_code: 'a < b && b > c' }, { suggestion_code: 'a < b' },
+    { existing_code: 'a < b\n```\n&lt;', suggestion_code: 'a < b && b > c' }].entries()) {
+    const f = { ...A, content: 'check <x> & &lt;', severity: 'medium', demoted_from: 'high', ...codes };
+    const body = commentBody(f, { style: 'extended' });
+    state.comments.push({ ...owned, id: i + 1, path: f.path, line: 3, body });
+  }
+  await publish([], { paths: [B.path] });
+  const entries = stateOf(state).items;
+  assert.equal(entries.length, 3);
+  for (const item of entries) {
+    assert.equal(item.finding.demoted_from, 'high');
+    assert.equal(commentBody(item.finding, { style: 'extended' }), state.comments[item.comment.id - 1].body);
+  }
+});
