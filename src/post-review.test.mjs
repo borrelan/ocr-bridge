@@ -1396,3 +1396,11 @@ test('protected baseline checks authority before any remote mutations or reports
   const api=await fixturePoster(t,reportData(),{state},{OCR_PROTECTED_BASELINE:'1'});
   assert.ok(api.received.some(r=>r.method==='POST' && r.url.endsWith('/issues/1/comments')));
 });
+
+test('unplaced suggestions and evidence retain code bytes through failed publication', async t => {
+  const code = 'if (a < b && b > c) return " &lt; ``` ";';
+  const f = finding({ existing_code: code, suggestion_code: code });
+  const api = await fixturePoster(t, reportData([f]), { failInline: true }, {}, true);
+  assert.ok(publishedSummary(api).includes(code));
+  assert.equal(commentBody(f, { style: 'extended' }).split(code).length, 3);
+});

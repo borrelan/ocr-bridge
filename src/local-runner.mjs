@@ -300,7 +300,8 @@ export class LocalRunner {
         const existing = this.records.get(name);
         if (!existing) { job = { ...job, name }; selected = true; break; }
         if (!sameRequest(existing.job, job)) throw fault('name_collision', 'job name collision');
-        if (existing.cancelReason !== 'pr_superseded') return { created: false, name: existing.job.name };
+        const reopened = existing.cancelReason === 'pr_closed' && this.verifyHead;
+        if (!reopened && existing.cancelReason !== 'pr_superseded') return { created: false, name: existing.job.name };
         if (!this.verifyHead) throw fault('job_preflight_failed', 'current head verification required');
       }
       if (!selected) throw fault('job_generation_limit');

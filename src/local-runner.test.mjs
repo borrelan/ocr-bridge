@@ -1440,3 +1440,26 @@ test('incomplete or misbound private baselines cannot advance coverage', async t
   }
   await runner.close();
 });
+
+test('same-head reopen admits one verified generation after close and restart', async t => {
+  const f = await fixture(t), task = job('ocr-reopen');
+  let state = 'open';
+  const cfg = { verifyHead: true, debounceMs: 60000, checkJob: async () => ({ state, head: HEAD }) };
+  let runner = f.make(cfg);
+  await runner.init();
+  await runner.enqueue(task);
+  for (const generation of [1, 2]) {
+    await runner.cancelPR({ provider: 'github', repo: 'owner/repo', pr: 7 });
+    await runner.close();
+    runner = f.make(cfg);
+    await runner.init();
+    state = 'closed';
+    await assert.rejects(runner.enqueue(task), { code: 'pr_closed' });
+    state = 'open';
+    const name = task.name + '-g' + generation;
+    assert.deepEqual(await runner.enqueue(task), { created: true, name });
+    assert.deepEqual(await runner.enqueue(task), { created: false, name });
+    assert.equal((await f.read(task.name)).reason, 'pr_closed');
+  }
+  await runner.close();
+});

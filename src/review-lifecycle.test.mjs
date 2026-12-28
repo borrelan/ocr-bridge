@@ -229,8 +229,9 @@ test('reference conflicts never overwrite retained identity even when a strict k
   assert.ok(result.observations.every(o => o.id !== id));
   assert.deepEqual(plan(result.ledger, inputs, context(2)).ledger, result.ledger);
   const unknown = plan(initial, [finding({ ocrId: sha('unknown') })], context(2));
-  assert.equal(unknown.ledger.items.length, 2);
-  assert.notEqual(unknown.observations[0].id, id);
+  assert.equal(unknown.ledger.items.length, 1);
+  assert.equal(unknown.observations[0].id, id);
+  assert.ok(unknown.warnings.some(w => w.code === 'unknown_reference'));
 });
 
 test('absence requires explicit scope, unchanged base and nonnull unchanged policy', () => {

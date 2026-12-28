@@ -106,6 +106,7 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
   const selected = new Set(findings.selected.map(legacyFingerprint));
   const selectedIds = new Set(plan.observations.filter(o => selected.has(legacyFingerprint(o.finding))).map(o => o.id));
   const failed = [];
+  const unplaced = ({ finding }) => failed.push({ finding, path: finding.path, line: finding.end_line ?? finding.start_line });
   const warnings = [...plan.warnings];
   let posted = 0, updated = 0, suppressed = 0;
   const current = new Set(plan.observations.map(o => o.id));
@@ -204,7 +205,7 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
       warnings.push({ code: 'finding_update_uncertain', message: 'An existing finding update could not be confirmed. Its original thread was retained.' });
       if (current.has(entry.id) && selectedIds.has(entry.id)) {
         suppressed--;
-        failed.push({ path: entry.finding.path, line: entry.finding.end_line ?? entry.finding.start_line, body });
+        unplaced(entry);
       }
     }
   }
@@ -213,8 +214,8 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
     const entry = entries.get(o.id);
     if (entry.comment || !selectedIds.has(o.id)) continue;
     const inline = format.inline(entry.finding)[0];
-    if (!inline || entry.delivery === 'uncertain') {
-      failed.push({ path: entry.finding.path, line: entry.finding.end_line ?? entry.finding.start_line, body: inlineBody(entry) });
+    if (o.untrusted || !inline || entry.delivery === 'uncertain') {
+      unplaced(entry);
       if (entry.delivery === 'uncertain') warnings.push({ code: 'publication_uncertain', message: 'An earlier create has no confirmed receipt; it was not replayed.' });
       else entry.delivery = 'unplaced';
       continue;
@@ -241,13 +242,13 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
         for (let i = 0; i < batch.length; i++) {
           await submit([batch[i]]);
           if (warnings.some(w => w.code === 'publication_uncertain')) {
-            for (const item of batch.slice(i + 1)) { item.entry.delivery = 'pending'; failed.push(item.inline); }
+            for (const item of batch.slice(i + 1)) { item.entry.delivery = 'pending'; unplaced(item.entry); }
             break;
           }
         }
         return;
       }
-      batch[0].entry.delivery = 'unplaced'; failed.push(batch[0].inline); return;
+      batch[0].entry.delivery = 'unplaced'; unplaced(batch[0].entry); return;
     }
     try {
       comments = roots(await githubComments(api, token, `/repos/${repo}/pulls/${pr}/comments`));
@@ -255,15 +256,15 @@ export async function publishGithubLifecycle({ api, token, context, data, findin
     } catch (error) {
       if (error.code === 'credential_refresh_failed') throw error;
     }
-    for (const { entry, inline } of batch) {
+    for (const { entry } of batch) {
       if (entry.comment) posted++;
-      else { failed.push(inline); warnings.push({ code: 'publication_uncertain', message: 'New finding publication lacks a confirmed receipt; no automatic replay was attempted.' }); }
+      else { unplaced(entry); warnings.push({ code: 'publication_uncertain', message: 'New finding publication lacks a confirmed receipt; no automatic replay was attempted.' }); }
     }
   };
   for (let i = 0; i < pending.length; i += 50) {
     await submit(pending.slice(i, i + 50));
     if (warnings.some(w => w.code === 'publication_uncertain')) {
-      for (const item of pending.slice(i + 50)) { item.entry.delivery = 'pending'; failed.push(item.inline); }
+      for (const item of pending.slice(i + 50)) { item.entry.delivery = 'pending'; unplaced(item.entry); }
       break;
     }
   }

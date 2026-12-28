@@ -396,3 +396,41 @@ test('quick and deep retain independent checkpoints through intervening and part
   assert.equal(stateOf(state).items.find(i => i.finding.path === A.path).state,'resolved');
   assert.equal(stateOf(state).items.find(i => i.finding.path === B.path).state,'open');
 });
+
+test('untrusted finding IDs cannot create duplicate threads or resolve unrelated history', async t => {
+  const { state, publish } = await scenario(t);
+  const env = { OCR_CHECKPOINT_POLICY_SHA: POLICY };
+  await publish([A, B], { env });
+  const [a, b] = [A, B].map(f => stateOf(state).items.find(i => i.finding.path === f.path).id);
+  let sequence = 1;
+  for (const id of [a.slice(1), a + '22', digest('unknown'), b, a]) {
+    const claims = [{ ...A, content: `[OCR-ID:${id}] ${A.content}` }];
+    if (id === a) claims.push({ ...A, content: `[OCR-ID:${a}] another cause` });
+    const attempt = { sequence: ++sequence, env, rejected: true, errorCode: 'publication_incomplete' };
+    await publish(claims, attempt);
+    const beforeReplay = stateOf(state);
+    await publish(claims, attempt);
+    assert.deepEqual(stateOf(state), beforeReplay);
+    assert.equal(state.comments.length, 2);
+    assert.equal(stateOf(state).items.find(i => i.id === b).state, 'open');
+    assert.equal(parseCheckpoint(state.reports[0].body).head, '1'.repeat(40));
+    assert.ok(state.comments.find(c => c.path === A.path).body.includes(A.content));
+    assert.match(state.reports[0].body, /reads the parent directory/);
+  }
+  assert.match(state.reports[0].body, /another cause/);
+  await publish([{ ...A, existing_code: 'save(path)', content: 'Distinct write failure' }], { sequence: ++sequence, env });
+  assert.equal(state.comments.length, 3);
+  assert.match(state.comments[2].body, /Distinct write failure/);
+});
+
+test('legacy import separates raw suggestion code from encoded prose and publisher labels', async t => {
+  const { state, publish } = await scenario(t);
+  const finding = { ...A, content: 'a < b & literal &lt;', suggestion_code: 'if (a < b && c > d) return "&#96; &lt; ```";' };
+  state.comments.push({ ...owned, id: 51, path: A.path, line: 3, commit_id: '0'.repeat(40), body: commentBody(finding) });
+  await publish([], { paths: [B.path] });
+  const imported = stateOf(state).items[0].finding;
+  assert.equal(imported.content, finding.content);
+  assert.equal(imported.suggestion_code, finding.suggestion_code);
+  assert.ok(commentBody(imported).includes(finding.suggestion_code));
+  assert.ok(state.comments[0].body.includes(finding.suggestion_code));
+});

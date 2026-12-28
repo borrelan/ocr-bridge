@@ -753,49 +753,58 @@ for (const variant of ['caller', 'dependency', 'rebase']) {
   });
 }
 
-test('a rebase onto a newer base with the same patch carries the review forward', async t => {
-  const { root, work, publish, run } = await setup(t);
-  fs.mkdirSync(path.join(root, 'tmp'));
-  const m1 = commit(work, 'base.txt', 'one\n', 'base');
-  git(work, 'checkout', '-q', '-b', 'pr');
-  const p1 = commit(work, 'src/a.rs', 'fn step(a) {}\n', 'pr change');
-  git(work, 'checkout', '-q', 'main');
-  git(work, 'commit', '-q', '--allow-empty', '-m', 'main moves without tree changes');
-  const m2 = git(work, 'rev-parse', 'HEAD');
-  git(work, 'checkout', '-q', 'pr');
-  git(work, 'rebase', '-q', 'main');
-  const p1r = git(work, 'rev-parse', 'HEAD');
-  assert.notEqual(p1r, p1);
-  publish({ 'refs/heads/main': m2, 'refs/pull/7/head': p1r });
-  // p1 must stay fetchable by id, as on GitHub after a force-push.
-  publish({ 'refs/keep/p1': p1 });
+for (const changedTree of [true, false]) {
+  test('equal patch after rebase ' + (changedTree ? 'requires review when the base tree changes' : 'carries forward with identical trees'), async t => {
+    const { root, work, publish, run } = await setup(t);
+    fs.mkdirSync(path.join(root, 'tmp'));
+    const m1 = commit(work, 'base.txt', 'one\n', 'base');
+    git(work, 'checkout', '-q', '-b', 'pr');
+    const p1 = commit(work, 'src/a.rs', 'fn step(a) {}\n', 'pr change');
+    git(work, 'checkout', '-q', 'main');
+    if (changedTree) commit(work, 'contract.txt', 'new contract', 'main changes');
+    else git(work, 'commit', '-q', '--allow-empty', '-m', 'main moves without tree changes');
+    const m2 = git(work, 'rev-parse', 'HEAD');
+    git(work, 'checkout', '-q', 'pr');
+    git(work, 'rebase', '-q', 'main');
+    const p1r = git(work, 'rev-parse', 'HEAD');
+    assert.notEqual(p1r, p1);
+    publish({ 'refs/heads/main': m2, 'refs/pull/7/head': p1r });
+    // p1 must stay fetchable by id, as on GitHub after a force-push.
+    publish({ 'refs/keep/p1': p1 });
 
-  const carried = run({
-    BASE_REF: 'main', HEAD_SHA: p1r, CHECKPOINT_SHA: p1, CHECKPOINT_BASE_SHA: m1,
-  });
-  assert.equal(carried.status, 0, carried.stderr);
-  assert.match(carried.stderr, /rebased, patch unchanged/);
-  assert.deepEqual(carried.reviews, [], 'the model did not run');
-  assert.deepEqual(carried.posts, [{ argv: ['--carry-forward'], head: p1r, base: m2, previous: p1 }]);
+    const carried = run({
+      BASE_REF: 'main', HEAD_SHA: p1r, CHECKPOINT_SHA: p1, CHECKPOINT_BASE_SHA: m1,
+    });
+    assert.equal(carried.status, 0, carried.stderr);
+    if (changedTree) {
+      assert.equal(carried.reviews.length, 1);
+      assert.match(carried.reviews[0], new RegExp(`--from ${m2} `));
+      assert.ok(carried.posts.every(post => !post.argv.includes('--carry-forward')));
+      return;
+    }
+    assert.match(carried.stderr, /rebased, patch unchanged/);
+    assert.deepEqual(carried.reviews, [], 'the model did not run');
+    assert.deepEqual(carried.posts, [{ argv: ['--carry-forward'], head: p1r, base: m2, previous: p1 }]);
 
-  // Disabled: the same push is reviewed in full.
-  reset(root);
-  const off = run({
-    BASE_REF: 'main', HEAD_SHA: p1r, CHECKPOINT_SHA: p1, CHECKPOINT_BASE_SHA: m1,
-    OCR_SKIP_UNCHANGED_REBASE: 'false',
-  });
-  assert.equal(off.status, 0, off.stderr);
-  assert.equal(off.reviews.length, 1);
-  assert.match(off.reviews[0], new RegExp(`--from ${m2} `));
+    // Disabled: the same push is reviewed in full.
+    reset(root);
+    const off = run({
+      BASE_REF: 'main', HEAD_SHA: p1r, CHECKPOINT_SHA: p1, CHECKPOINT_BASE_SHA: m1,
+      OCR_SKIP_UNCHANGED_REBASE: 'false',
+    });
+    assert.equal(off.status, 0, off.stderr);
+    assert.equal(off.reviews.length, 1);
+    assert.match(off.reviews[0], new RegExp(`--from ${m2} `));
 
-  // A failed carry-forward (no summary to update) falls back to a review.
-  reset(root);
-  const fallback = run({
-    BASE_REF: 'main', HEAD_SHA: p1r, CHECKPOINT_SHA: p1, CHECKPOINT_BASE_SHA: m1, POSTER_EXIT: '1',
+    // A failed carry-forward (no summary to update) falls back to a review.
+    reset(root);
+    const fallback = run({
+      BASE_REF: 'main', HEAD_SHA: p1r, CHECKPOINT_SHA: p1, CHECKPOINT_BASE_SHA: m1, POSTER_EXIT: '1',
+    });
+    assert.match(fallback.stderr, /carry-forward failed; reviewing instead/);
+    assert.equal(fallback.reviews.length, 1);
   });
-  assert.match(fallback.stderr, /carry-forward failed; reviewing instead/);
-  assert.equal(fallback.reviews.length, 1);
-});
+}
 
 test('a changed patch is reviewed, incrementally when the base did not move', async t => {
   const { root, work, publish, run } = await setup(t);

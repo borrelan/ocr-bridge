@@ -12,11 +12,17 @@ const runtime = "# Retained operator settings\nOCR_RUNNER=docker\nOCR_ALLOWED_OW
 
 async function fixture(t, { app = responseApp, beforeResponse, raw } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gitreview-app-'));
+  let api, server;
+  t.after(async () => {
+    try {
+      await Promise.all([api, server].filter(Boolean).map(s => new Promise(resolve => { s.close(resolve); s.closeAllConnections(); })));
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  });
   const envPath = path.join(root, '.env.local');
   const secretDir = path.join(root, 'credentials');
   await fs.writeFile(envPath, runtime, { mode: 0o640 });
   let conversions = 0;
-  const api = http.createServer(async (req, res) => {
+  api = http.createServer(async (req, res) => {
     assert.equal(req.method, 'POST');
     assert.match(req.url, /^\/app-manifests\/fixturecode123\/conversions$/);
     conversions += 1;
@@ -25,12 +31,8 @@ async function fixture(t, { app = responseApp, beforeResponse, raw } = {}) {
     res.end(raw ?? JSON.stringify(app));
   });
   await new Promise((r) => api.listen(0, '127.0.0.1', r));
-  const server = createSetupServer({ manifest: { name: 'GitReview' }, envPath, secretDir, githubApi: `http://127.0.0.1:${api.address().port}` });
+  server = createSetupServer({ manifest: { name: 'GitReview' }, envPath, secretDir, githubApi: `http://127.0.0.1:${api.address().port}` });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(async () => {
-    await Promise.all([api, server].map(s => new Promise(resolve => { s.close(resolve); s.closeAllConnections(); })));
-    await fs.rm(root, { recursive: true, force: true });
-  });
   const base = `http://127.0.0.1:${server.address().port}`;
   const callback = async () => {
     const response = await fetch(base);
@@ -40,6 +42,43 @@ async function fixture(t, { app = responseApp, beforeResponse, raw } = {}) {
   };
   return { root, envPath, secretDir, base, callback, conversions: () => conversions };
 }
+
+const requestHost = (url, host) => new Promise((resolve, reject) => {
+  const req = http.get(url, {
+    setHost: false, headers: host === undefined ? {} : { Host: host },
+    signal: AbortSignal.timeout(2000),
+  }, res => {
+    let body = '';
+    res.setEncoding('utf8'); res.on('data', chunk => { body += chunk; });
+    res.on('error', reject);
+    res.on('end', () => resolve({ status: res.statusCode, body }));
+  });
+  req.on('error', reject);
+});
+
+test('setup rejects foreign and wrong-port Hosts before exposing state or converting credentials', async t => {
+  const f = await fixture(t);
+  const callback = await f.callback();
+  const port = new URL(f.base).port;
+  for (const host of [`attacker.example:${port}`, `127.0.0.1:${port === '65535' ? 1 : Number(port) + 1}`,
+    '127.0.0.1', `127.0.0.1.attacker.example:${port}`, `127.1:${port}`, undefined, '']) {
+    for (const url of [f.base, callback]) {
+      const response = await requestHost(url, host);
+      // Node may reject a missing HTTP/1.1 Host before the application runs.
+      if (!host) assert.ok([400, 403].includes(response.status), `Host ${String(host)}`);
+      else assert.equal(response.status, 403, `Host ${host}`);
+      assert.doesNotMatch(response.body, /state=|manifest|fixture-secret/);
+      assert.equal(f.conversions(), 0);
+      assert.equal(await fs.readFile(f.envPath, 'utf8'), runtime);
+      await assert.rejects(fs.stat(f.secretDir), { code: 'ENOENT' });
+    }
+  }
+  for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]) {
+    assert.equal((await requestHost(f.base, host)).status, 200);
+  }
+  assert.equal((await fetch(callback)).status, 200);
+  assert.equal(f.conversions(), 1);
+});
 
 test('registration preserves canonical settings and privately persists credentials without active JSON configuration', async t => {
   const f = await fixture(t);

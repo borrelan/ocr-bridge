@@ -18,7 +18,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 /** @typedef {{repo:string,pr:number,head:string,base:string,runId:string,startedAt:number,policySha:string|null}} LifecycleContext */
 /** @typedef {{id:number,path:string,body:string,commit_id?:string,original_commit_id?:string,
  * line?:number,start_line?:number,node_id?:string,html_url?:string,in_reply_to_id?:number}} LegacyComment */
-/** @typedef {{id:string,finding:NativeFinding,change:Change}} Observation */
+/** @typedef {{id:string,finding:NativeFinding,change:Change,untrusted?:boolean}} Observation */
 /** @typedef {{code:string,message:string}} LifecycleWarning */
 /** @typedef {{previous?:LifecycleLedger|null,findings:FindingInput[],context:LifecycleContext,
  * coveredPaths:ReadonlySet<string>|readonly string[],allowResolution:boolean,legacyComments?:LegacyComment[]}} PlanInput */
@@ -222,10 +222,26 @@ function importLegacy(ledger, comments, context, warn) {
       const provenance = validSha(comment.commit_id) ? comment.commit_id
         : validSha(comment.original_commit_id) ? comment.original_commit_id : null;
       // Undo one publisher encoding layer. Never interpret arbitrary HTML entities.
-      const prose = body.replace(marker[0], '').trim();
-      const content = prose.replace(/&lt;|&gt;|&amp;|<|>/g, token =>
+      let prose = body.replace(marker[0], '').trim();
+      const extended = prose.endsWith('_Evidence: model analysis; execution not demonstrated._');
+      if (extended) prose = prose.replace(/\n\n_Evidence: model analysis; execution not demonstrated\._$/, '');
+      const finding = { path: comment.path };
+      const label = /^(Critical|High|Medium|Low|Unknown severity)(?: · ([^\n]*?))? — /.exec(prose);
+      if (extended && label) {
+        prose = prose.slice(label[0].length);
+        if (label[1] !== 'Unknown severity') finding.severity = label[1].toLowerCase();
+        if (label[2]) finding.category = label[2];
+      } else if (/^(Important|Nit) — /.test(prose)) {
+        finding.severity = prose.startsWith('Important') ? 'high' : 'low';
+        prose = prose.replace(/^(Important|Nit) — /, '');
+      }
+      const suggestion = /\n\n(`{3,})suggestion\n([\s\S]*)\n\1$/.exec(prose);
+      if (suggestion) {
+        finding.suggestion_code = suggestion[2];
+        prose = prose.slice(0, suggestion.index);
+      }
+      finding.content = prose.replace(/&lt;|&gt;|&amp;|<|>/g, token =>
         ({ '&lt;': '<', '&gt;': '>', '&amp;': '&', '<': '&lt;', '>': '&gt;' })[token]);
-      const finding = { path: comment.path, content };
       if (positive(comment.line)) {
         finding.start_line = positive(comment.start_line) && comment.start_line <= comment.line ? comment.start_line : comment.line;
         finding.end_line = comment.line;
@@ -321,9 +337,9 @@ export function planLifecycle(input) {
     for (const input of inputs) {
       let item = input.target;
       if (item && blocked.has(item.id.toLowerCase())) { item = null; input.forceStrict = true; }
-      if (!item && !input.forceStrict) {
+      if (!item) {
         const strict = ledger.items.filter(candidate => candidate.key === input.key && !blocked.has(candidate.id.toLowerCase()));
-        if (strict.length === 1) item = strict[0];
+        if (strict.length === 1 && (!input.forceStrict || !claims.has(strict[0].id.toLowerCase()))) item = strict[0];
         else if (strict.length > 1) { warn('ambiguous_match'); input.forceStrict = true; }
         if (!item && !input.forceStrict) {
           const fingerprints = new Set(['critical', 'high', 'medium', 'low', '',
@@ -360,7 +376,8 @@ export function planLifecycle(input) {
       item.assessmentKey = assessmentKey;
       item.state = 'open'; item.resolvedAt = null; item.lastSeen = context.head; item.lastRun = context.runId;
       observed.add(item.id);
-      observations.set(item.id, { id: item.id, finding: structuredClone(input.finding), change: item.change });
+      observations.set(item.id, { id: item.id, finding: structuredClone(input.finding), change: item.change,
+        ...(input.forceStrict && { untrusted: true }) });
     }
     // Compare only unobserved history, after all current observations are known.
     // Shared evidence is a reason to withhold closure, never authority to merge.

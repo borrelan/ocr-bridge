@@ -45,6 +45,7 @@ if (!args.length || (deadline !== undefined && (!Number.isSafeInteger(deadline) 
     }, 250);
   }
   const budgetTimer = deadline === undefined ? undefined : setTimeout(() => {
+    if (requested) return;
     expired = true;
     console.error('[ocr-job] execution budget exhausted; flushing native results');
     stop('SIGINT');

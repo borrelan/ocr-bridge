@@ -202,7 +202,7 @@ export const commentBody = (finding, { provider = 'github', style = 'native' } =
     : `${label}${category} — ${safeMarkdown(content || 'No explanation provided.')}`];
   if (style === 'extended') {
     if (finding.existing_code) lines.push('', '**Code evidence**', '',
-      codeBlock(safeMarkdown(finding.existing_code)));
+      codeBlock(/<!--\s*ocr-/i.test(finding.existing_code) ? safeMarkdown(finding.existing_code) : finding.existing_code));
     if (finding.suggestion_code) {
       // A suggestion containing publisher control comments cannot be offered as a
       // commit-ready edit. Keep its complete text visible as escaped evidence.
@@ -398,8 +398,8 @@ export const buildSummary = ({
     lines.push('', '<details><summary>Findings the reviewer could not place inline</summary>', '');
     for (const item of failed) {
       lines.push(`#### \`${safeInline(item.path)}:${safeInline(item.line ?? 'unknown')}\``, '',
-        safeMarkdown(String(item.body).replace(FINGERPRINT_RE, '').trimEnd())
-          .replace(/&amp;(lt|gt|amp);/g, '&$1;'), '');
+        item.finding ? commentBody(item.finding, { style }).replace(FINGERPRINT_RE, '').trimEnd()
+          : safeMarkdown(String(item.body).replace(FINGERPRINT_RE, '').trimEnd()).replace(/&amp;(lt|gt|amp);/g, '&$1;'), '');
     }
     lines.push('</details>');
   }
@@ -769,14 +769,16 @@ export async function main() {
     }
     if (lifecycle) throw new Error('Review lifecycle context could not be verified.');
   }
+  const sources = new Map();
   let inline = [];
   const failed = [];
   const publicationWarnings = [];
   for (const finding of selected) {
     const comments = toInlineComments([finding], { provider, style });
+    for (const comment of comments) sources.set(comment, finding);
     if (comments.length) inline.push(...comments);
     else failed.push({ path: finding.path, line: finding.start_line ?? finding.end_line,
-      body: commentBody(finding, { provider, style }) });
+      finding });
   }
   let suppressed = 0;
 
@@ -855,7 +857,8 @@ export async function main() {
 
   const summaryBody = buildSummary({
     data, posted, total: admitted.length, admitted, suppressed, excluded, duplicates,
-    failed, deferred, checkpoint, retainedCheckpoint, retainedDeepCheckpoint: parseCheckpoint(current?.body, 'deep'), round, nitsSummaryOnly, context: process.env, publicationWarnings, style,
+    failed: failed.map(item => ({ ...item, finding: item.finding ?? sources.get(item) })),
+    deferred, checkpoint, retainedCheckpoint, retainedDeepCheckpoint: parseCheckpoint(current?.body, 'deep'), round, nitsSummaryOnly, context: process.env, publicationWarnings, style,
   });
   const written = await writeSticky(api, provider, token, repo, pr, current, summaryBody);
   sticky = current || written;

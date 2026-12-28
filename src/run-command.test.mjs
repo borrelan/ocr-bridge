@@ -10,6 +10,20 @@ const run = (args, env = {}) => spawnSync(process.execPath, [command, ...args], 
   env: { ...process.env, OCR_JOB_DEADLINE_AT: '', ...env }, encoding: 'utf8', timeout: 25000,
 });
 
+async function waitForStopped(pid, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  do {
+    try { process.kill(pid, 0); }
+    catch (error) { if (error.code === 'ESRCH') return; throw error; }
+    if (process.platform === 'linux') {
+      try { if (/\) [ZX] /.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'))) return; }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  } while (Date.now() < deadline);
+  assert.fail(`owned descendant ${pid} remained live after ${timeoutMs}ms`);
+}
+
 test('command boundary preserves arguments and exit status without a deadline', () => {
   const r = run([process.execPath, '-e', 'process.stdout.write(process.argv[1]);process.exitCode=7', '$(must-not-execute)']);
   assert.equal(r.status, 7); assert.equal(r.stdout, '$(must-not-execute)');
@@ -34,17 +48,53 @@ test('budget expiry softly interrupts the launcher and preserves its native resu
   assert.equal(r.status, 124, r.stderr); assert.equal(fs.readFileSync(output, 'utf8'), 'native-partial');
 });
 
-test('a launcher exit cannot leave its owned descendant running', t => {
+test('a launcher exit cannot leave its owned descendant running', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-descendant-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const pidfile = path.join(root, 'pid');
-  const script = 'const{spawn}=require("node:child_process");const fs=require("node:fs");const c=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});fs.writeFileSync(process.argv[1],String(c.pid));c.unref();';
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = 'const{spawn}=require("node:child_process");const fs=require("node:fs");const c=spawn(process.execPath,["-e","setTimeout(()=>{},30000)"],{stdio:"ignore"});fs.writeFileSync(process.argv[1],String(c.pid));c.unref();';
   const r = run([process.execPath, '-e', script, pidfile]);
   assert.equal(r.status, 0, r.stderr);
   const pid = Number(fs.readFileSync(pidfile, 'utf8'));
-  // A reaped process or a terminated orphan awaiting PID1 both prove no live work.
-  try { assert.match(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'), /\) [ZX] /); }
-  catch (e) { if (e.code !== 'ENOENT') throw e; }
+  assert.ok(Number.isSafeInteger(pid) && pid > 1);
+  await waitForStopped(pid);
+});
+
+for (const [first, status] of [['SIGTERM', 143], ['SIGINT', 130], ['checkpoint', 75]]) {
+  test(`first ${first} remains authoritative when the budget expires during flush`, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-first-stop-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const child = `
+      const fs = require('node:fs');
+      process.once('SIGINT', () => {
+        fs.writeFileSync(process.env.OCR_TMPDIR + '/review.stop', 'result');
+        const remaining = Number(process.env.OCR_JOB_DEADLINE_AT) - 60000 - Date.now();
+        setTimeout(() => { process.stdout.write('flushed-after-budget'); process.exit(0); }, Math.max(0, remaining) + 150);
+      });
+      ${first === 'checkpoint' ? "fs.writeFileSync(process.env.OCR_TMPDIR + '/review.stop', 'result');" : `process.kill(process.ppid, '${first}');`}
+      setInterval(() => {}, 100);
+    `;
+    const result = run(['--interrupt', process.execPath, '-e', child], {
+      OCR_JOB_DEADLINE_AT: String(Date.now() + 61000), OCR_TMPDIR: dir, OCR_CHECKPOINT_OUTPUT: 'result',
+    });
+    assert.equal(result.status, status, result.stderr);
+    assert.equal(result.stdout, 'flushed-after-budget');
+    assert.doesNotMatch(result.stderr, /budget exhausted/);
+  });
+}
+
+test('budget expiry remains authoritative when TERM arrives during its flush', () => {
+  const child = `
+    process.once('SIGINT', () => {
+      process.kill(process.ppid, 'SIGTERM');
+      setTimeout(() => { process.stdout.write('flushed'); process.exit(0); }, 80);
+    });
+    setInterval(() => {}, 100);
+  `;
+  const result = run(['--interrupt', process.execPath, '-e', child], { OCR_JOB_DEADLINE_AT: String(Date.now() + 61000) });
+  assert.equal(result.status, 124, result.stderr);
+  assert.equal(result.stdout, 'flushed');
+  assert.match(result.stderr, /budget exhausted/);
 });
 
 test('an unresponsive command is forcibly stopped within the publication reserve', t => {

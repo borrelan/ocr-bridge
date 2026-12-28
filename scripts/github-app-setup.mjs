@@ -103,7 +103,10 @@ export function createSetupServer({ manifest, secretDir, envPath, githubApi = 'h
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+    const port = req.socket.localPort;
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
+      || req.headersDistinct.host?.length !== 1
+      || ![`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`].includes(req.headers.host)) {
       res.writeHead(403); res.end(); return;
     }
     const url = new URL(req.url, 'http://127.0.0.1');
