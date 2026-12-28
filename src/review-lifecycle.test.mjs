@@ -331,6 +331,17 @@ test('an imported root needs two compatible complete assessments before absence 
   assert.equal(plan(baseline, [], context(4)).ledger.items[0].state, 'resolved');
 });
 
+test('legacy categories and prose reverse exactly one layer of their own publisher encoding', () => {
+  const special = 'a&b <tag> `| &amp; &lt; &gt; &#96; &#124; &#39;';
+  const original = finding({ category: special, content: special });
+  const body = commentBody(original, { style: 'extended' });
+  const item = plan(null, [], context(), { legacyComments: [legacy({ body })] }).ledger.items[0];
+  assert.equal(item.finding.category, special);
+  assert.equal(item.finding.content, special);
+  assert.equal(item.key, plan(null, [original]).ledger.items[0].key);
+  assert.equal(commentBody(item.finding, { style: 'extended' }), body);
+});
+
 test('legacy ranges survive import and conflicting or duplicate receipts cannot merge causes', () => {
   const old = legacy({ start_line: 2, line: 4 });
   const seed = plan(null, [], context(), { legacyComments: [old] }).ledger.items[0];

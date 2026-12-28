@@ -230,6 +230,11 @@ const WARNING_MESSAGES = {
   invalid_legacy_comment: 'A malformed historical finding comment was not imported.',
 };
 
+// Undo only publisher-owned escapes, in reverse order. Decode ampersands
+// last so a literal entity in model text survives the round trip.
+const decodeProse = text => text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+const decodeInline = text => decodeProse(text.replaceAll('&#96;', '`').replaceAll('&#124;', '|'));
+
 function importLegacy(ledger, comments, context, warn) {
   const matches = [];
   const seen = new Map();
@@ -271,7 +276,7 @@ function importLegacy(ledger, comments, context, warn) {
       if (extended && label) {
         prose = prose.slice(label[0].length);
         if (label[1] !== 'Unknown severity') finding.severity = label[1].toLowerCase();
-        if (label[2]) finding.category = label[2];
+        if (label[2]) finding.category = decodeInline(label[2]);
       } else if (/^(Important|Nit) — /.test(prose)) {
         finding.severity = prose.startsWith('Important') ? 'high' : 'low';
         prose = prose.replace(/^(Important|Nit) — /, '');
@@ -291,8 +296,7 @@ function importLegacy(ledger, comments, context, warn) {
         finding.existing_code = evidence[2];
         prose = prose.slice(0, evidence.index);
       }
-      finding.content = prose.replace(/&lt;|&gt;|&amp;/g, token =>
-        ({ '&lt;': '<', '&gt;': '>', '&amp;': '&' })[token]);
+      finding.content = decodeProse(prose);
       if (positive(comment.line)) {
         finding.start_line = positive(comment.start_line) && comment.start_line <= comment.line ? comment.start_line : comment.line;
         finding.end_line = comment.line;
