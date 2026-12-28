@@ -436,12 +436,19 @@ export function planLifecycle(input) {
       .map(item => evidenceKey(item.finding)).filter(Boolean));
     if (inputs.some(input => !input.hasReference && unobservedEvidence.has(evidenceKey(input.finding)))) warn('ambiguous_match');
     const assessed = new Set(coveredPaths);
-    const canResolve = allowResolution && previous && assessmentKey && !unsafeReferences;
+    const canAssess = allowResolution && assessmentKey && !unsafeReferences;
     for (const item of ledger.items) {
       if (observed.has(item.id) || item.lastRun === context.runId) continue;
-      if (canResolve && item.assessmentKey === assessmentKey && item.state === 'open' && assessed.has(item.finding.path)) {
+      item.change = 'not-rechecked';
+      if (!canAssess || item.state !== 'open' || !assessed.has(item.finding.path)) continue;
+      if (item.lastRun === '' && !Object.hasOwn(item, 'assessmentKey')) {
+        // Legacy roots have no policy provenance. Establish a baseline without
+        // inventing a sighting or closing on the first covered absence.
+        item.assessmentKey = assessmentKey;
+        item.lastRun = context.runId;
+      } else if (previous && item.assessmentKey === assessmentKey) {
         item.state = 'resolved'; item.resolvedAt = context.head; item.change = 'resolved'; item.lastRun = context.runId;
-      } else item.change = 'not-rechecked';
+      }
     }
     ledger.phase = 'published';
     ledger.run = { id: context.runId, head: context.head, base: context.base, startedAt: context.startedAt, policySha: context.policySha };

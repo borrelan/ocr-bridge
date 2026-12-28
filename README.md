@@ -240,7 +240,9 @@ total token cap or select fewer files. OCR 1.14.11 runs file review and analysis
 in parallel; a partial walkthrough is separate from file-review coverage.
 Its native `--analysis` mode cannot be combined with `--resume`, so removing a
 token cap does not guarantee that a large PR finishes within the job deadline.
-The bridge does not automatically resume or replay incomplete reviews.
+Quick reviews can automatically resume failed verifier items once within the
+same job when the PR is still current and the retry conditions in
+[the review report](docs/review-report.md) hold. Deep analysis is excluded.
 
 The PR title and description reach the model through `--background`, OCR's
 channel for requirement context. The receiver joins them (title first) and

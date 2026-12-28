@@ -309,6 +309,28 @@ test('owned marked legacy roots migrate across severity variants without changin
   assert.equal(migrated.ledger.items[0].finding.severity, 'critical');
 });
 
+test('an imported root needs two compatible complete assessments before absence resolves it', () => {
+  const imported = plan(null, [], context(), { legacyComments: [legacy()] }).ledger;
+  const item = imported.items[0];
+  assert.equal(item.state, 'open');
+  assert.equal(item.lastSeen, head('b'));
+  const persisted = readLifecycle(encodeLifecycle(imported), context());
+  assert.equal(plan(persisted, [], context(2)).ledger.items[0].state, 'resolved');
+  for (const [options, overrides] of [
+    [{}, { allowResolution: false }], [{}, { coveredPaths: [] }],
+    [{ policySha: sha('different') }, {}], [{ base: head('c') }, {}],
+  ]) {
+    assert.equal(plan(persisted, [], context(2, options), overrides).ledger.items[0].state, 'open');
+  }
+  // A snapshot written by the old importer has no policy provenance.
+  delete item.assessmentKey;
+  item.lastRun = '';
+  const partial = plan(imported, [], context(2), { allowResolution: false }).ledger;
+  const baseline = plan(partial, [], context(3)).ledger;
+  assert.equal(baseline.items[0].state, 'open');
+  assert.equal(plan(baseline, [], context(4)).ledger.items[0].state, 'resolved');
+});
+
 test('legacy ranges survive import and conflicting or duplicate receipts cannot merge causes', () => {
   const old = legacy({ start_line: 2, line: 4 });
   const seed = plan(null, [], context(), { legacyComments: [old] }).ledger.items[0];

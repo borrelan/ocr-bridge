@@ -95,9 +95,9 @@ the local service runs the Node entrypoint directly with Docker CLI access.
 `Dockerfile.job.native` adopts an explicitly qualified native OCR executable in
 the existing worker image. The operator supplies `BASE_JOB_IMAGE` as the exact
 local base image ID or digest and assembles a narrow private build context with
-this Dockerfile, `native/opencodereview` (the qualified ELF), the canonical
-`src/run-review.sh`, `src/post-review.mjs`, `src/github-review-lifecycle.mjs`,
-`src/review-api.mjs`, and an `evidence/` directory, which may be empty. Do not use
+this Dockerfile, `native/opencodereview` (the qualified ELF), every source file in
+the Dockerfile's `COPY src/…` instruction (preserving its `src/` path), and an
+`evidence/` directory, which may be empty. Do not use
 the repository's broad runtime tree or copy its default `.dockerignore` into
 that context. Keep binaries, evidence bundles, `.env` files and credentials out
 of Git. Verify the executable digest/source revision and base image before
