@@ -6,10 +6,17 @@
 - GitHub: `X-Hub-Signature-256: sha256=<hex>`.
 - Gitea: `X-Hub-Signature-256` or the unprefixed hex `X-Gitea-Signature`.
 - An unset/empty secret is a fatal startup error for an enabled provider.
-- Deliveries are answered `202` before work starts; failures happen in the Job,
-  so a provider retry does not duplicate work (the Job name is deterministic).
+- Deliveries are answered `202` after durable Docker enqueue or Kubernetes Job
+  acceptance. Admission failures return `503`; deterministic identities suppress
+  duplicate deliveries. An uncertain publication is not blindly replayed.
 
 ## Credentials
+
+For the optional Docker backend, the receiver reads protected credential files
+at dispatch. Durable queue metadata excludes Git and inference tokens. Docker's
+private container environment contains the execution credentials: access to the
+daemon or socket is root-equivalent and must remain restricted. Container stdout
+is bounded and redacted before being retained on the configured NFS storage.
 
 | Credential | Scope | Notes |
 |---|---|---|
@@ -27,6 +34,12 @@
   network or put TLS in front. `webUrl` is only used for links.
 
 ## Command authorization
+
+Local Docker deployments require `OCR_ALLOWED_OWNERS` or
+`OCR_ALLOWED_REPOSITORIES`. These environment settings optionally restrict the
+Kubernetes backend too; leaving both unset preserves upstream admission behavior.
+Checkpoints are accepted only from the configured App or Gitea bot, including
+across paginated comments; a marker from an arbitrary commenter is not authority.
 
 - GitHub: `OWNER`/`MEMBER`/`COLLABORATOR` only (`policy.allowedAssociations`).
 - Gitea: the collaborator permission endpoint must return owner/admin/write.

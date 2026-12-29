@@ -6,6 +6,9 @@ FROM node:24.22.1-bookworm-slim
 
 WORKDIR /app
 COPY src/receiver.mjs /app/receiver.mjs
+COPY src/kubernetes-runner.mjs src/comment-identity.mjs src/review-api.mjs /app/
+COPY src/github-review-lifecycle.mjs src/review-coverage.mjs src/review-lifecycle.mjs src/review-threads.mjs /app/
+COPY src/review-context.mjs src/local-runner.mjs src/source-collection.mjs /app/
 
 ENV NODE_EXTRA_CA_CERTS=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
 EXPOSE 8080
